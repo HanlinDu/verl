@@ -623,14 +623,17 @@ class AgentLoopWorker:
         if identity is None:
             trace = None
         else:
-            batch_id, sample_count = identity
+            # chunk() keeps the parent batch metadata but slices the actual rows.
+            batch_id, batch_sample_count = identity
+            worker_sample_count = len(batch)
         if trace is not None:
             trace.mark(
                 "worker_batch_begin",
                 batch=batch_id,
                 worker=self._worker_index,
                 worker_pid=os.getpid(),
-                sample_count=sample_count,
+                batch_sample_count=batch_sample_count,
+                worker_sample_count=worker_sample_count,
                 reused=self._worker_reused,
             )
         sampling_params = dict(
@@ -726,7 +729,8 @@ class AgentLoopWorker:
                 batch=batch_id,
                 worker=self._worker_index,
                 worker_pid=os.getpid(),
-                sample_count=sample_count,
+                batch_sample_count=batch_sample_count,
+                worker_sample_count=worker_sample_count,
                 result_count=len(outputs),
             )
             trace.flush()
@@ -739,7 +743,8 @@ class AgentLoopWorker:
                 batch=batch_id,
                 worker=self._worker_index,
                 worker_pid=os.getpid(),
-                sample_count=sample_count,
+                batch_sample_count=batch_sample_count,
+                worker_sample_count=worker_sample_count,
                 result_count=len(output),
             )
             trace.flush()

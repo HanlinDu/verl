@@ -322,6 +322,10 @@ are buffered and published under `unified-trace/<run_id>/`. On a CPU, run
 Compare driver entry to the final step return, not container uptime. Generation can overlap
 the previous update; do not add a whole batch's generation to its consumer step. Update
 call latency is not per-device kernel time. The host exit status remains an independent check.
+Worker records distinguish the whole submitted batch (`batch_sample_count`) from the
+rows this worker received (`worker_sample_count`) and returned (`result_count`). The
+checker compares each worker with its own dispatch and distinct samples, not LLM turns.
+Old worker records with only `sample_count` do not prove the received count by themselves.
 
 ## Functional Support
 

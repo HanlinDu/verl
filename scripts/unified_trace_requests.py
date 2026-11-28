@@ -8,7 +8,7 @@ not carry the batch carrier).
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 NS = 1_000_000_000
 REQUEST_STAGES = (
@@ -191,10 +191,20 @@ def analyze_requests(events, batches, origin_ns):
         results = _index(rows, "driver_worker_result", batch, "worker")
         _require(set(dispatch) == set(results), f"batch {batch}: dispatch/result worker mismatch")
 
+        ready = _index(rows, "worker_result_ready", batch, "worker")
+        worker_end = _index(rows, "worker_batch_end", batch, "worker")
         worker_batch = _index(rows, "worker_batch_begin", batch, "worker")
-        _require(set(worker_batch) == set(dispatch), f"batch {batch}: worker_batch_begin coverage mismatch")
-        for worker, event in worker_batch.items():
-            _require(type(event.get("reused")) is bool, f"batch {batch}: worker_batch_begin missing reused")
+        for group in (worker_batch, worker_end, ready):
+            _require(group.keys() == dispatch.keys(), f"batch {batch}: worker event coverage mismatch")
+            for worker, event in group.items():
+                sent = _int(dispatch[worker], "sample_count", batch)
+                label = f"batch {batch} worker {worker}: {event['name']}"
+                _require(_int(event, "batch_sample_count", batch) == expected, f"{label} batch count mismatch")
+                _require(_int(event, "worker_sample_count", batch) == sent, f"{label} worker count mismatch")
+                if group is worker_batch:
+                    _require(type(event.get("reused")) is bool, f"{label} missing reused")
+                else:
+                    _require(_int(event, "result_count", batch) == sent, f"{label} result count mismatch")
         for worker, event in dispatch.items():
             _require(_int(event, "sample_count", batch) > 0, f"batch {batch}: empty dispatch")
         for worker, event in results.items():
@@ -233,6 +243,7 @@ def analyze_requests(events, batches, origin_ns):
             )
 
         timings = {}
+        sample_owner = {}
         for key in request_keys:
             ordered = [_clock(stage_events[name][key], batch, origin_ns) for name in REQUEST_STAGES]
             _require(
@@ -242,6 +253,11 @@ def analyze_requests(events, batches, origin_ns):
             events_at_key = {name: stage_events[name][key] for name in REQUEST_STAGES}
             worker = _int(events_at_key["client_enter"], "worker", batch)
             _require(worker in dispatch, f"batch {batch}: request uses unknown worker")
+            _require(sample_owner.setdefault(key[0], worker) == worker, f"batch {batch}: sample changed worker")
+            _require(
+                all(_int(ev, "worker", batch) == worker for ev in events_at_key.values()),
+                f"batch {batch}: request stages disagree on worker",
+            )
             _require(
                 _int(events_at_key["client_enter"], "sample_index", batch) >= 0, f"batch {batch}: invalid sample_index"
             )
@@ -264,14 +280,14 @@ def analyze_requests(events, batches, origin_ns):
             )
             timings[key] = dict(zip(REQUEST_STAGES, ordered, strict=True))
 
-        ready = _index(rows, "worker_result_ready", batch, "worker")
-        _require(set(ready) == set(dispatch), f"batch {batch}: worker_result_ready coverage mismatch")
-        ready_ns = {worker: _clock(event, batch, origin_ns) for worker, event in ready.items()}
-        for worker, event in ready.items():
+        samples_by_worker = Counter(sample_owner.values())
+        for worker, event in dispatch.items():
             _require(
-                _int(event, "sample_count", batch) == _int(dispatch[worker], "sample_count", batch),
-                f"batch {batch}: worker_result_ready count mismatch",
+                samples_by_worker[worker] == _int(event, "sample_count", batch),
+                f"batch {batch} worker {worker}: distinct sample count mismatch",
             )
+        ready_ns = {worker: _clock(event, batch, origin_ns) for worker, event in ready.items()}
+        for worker in ready:
             _require(
                 ready_ns[worker] <= _clock(results[worker], batch, origin_ns),
                 f"batch {batch}: worker_result_ready follows driver result",
@@ -324,6 +340,7 @@ def analyze_requests(events, batches, origin_ns):
                 key.removesuffix("_ns") + "_s": _seconds(value) for key, value in breakdown_ns.items()
             },
             "worker_count": len(dispatch),
+            "worker_sample_counts": dict(samples_by_worker),
             "request_count": len(request_keys),
             "winner": {
                 "req": winner[0],

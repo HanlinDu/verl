@@ -15,15 +15,33 @@ from unified_trace_request_fixture import build_one_batch_fixture  # noqa: E402
 from unified_trace_requests import _inflight_summary, analyze_requests  # noqa: E402
 
 NS = 1_000_000_000
+WORKER_NAMES = ("worker_batch_begin", "worker_batch_end", "worker_result_ready")
+
+
+def _submit_and_analyze(events):
+    clock, _ = build_one_batch_fixture()
+    submit = next(event for event in events if event["name"] == "gen_task_submit")
+    return analyze_requests(events, {1: submit}, clock["start_mono_ns"])
+
+
+def _mutate(events, name, worker, **fields):
+    for event in events:
+        if event["name"] == name and event.get("worker") == worker:
+            event.update(fields)
+            return
+    msg = f"missing {name} for worker {worker}"
+    raise AssertionError(msg)
 
 
 def test_fixture_lineage_breakdown_and_cli_path(tmp_path):
     clock, events = build_one_batch_fixture()
-    submit = next(e for e in events if e["name"] == "gen_task_submit")
+    submit = next(event for event in events if event["name"] == "gen_task_submit")
     result = analyze_requests(events, {1: submit}, clock["start_mono_ns"])
     row = result[1]
-    assert row["expected_requests"] == 2
-    assert row["request_count"] == 4
+    assert row["expected_requests"] == 5
+    assert row["request_count"] == 6
+    assert row["worker_count"] == 2
+    assert row["worker_sample_counts"] == {0: 2, 1: 3}
     assert row["winner"] == {"req": 0, "turn": 0, "worker": 0, "worker_reused": False}
     assert row["first_dispatch_breakdown_s"]["submit_to_dispatch_s"] == pytest.approx(14e-9)
     assert row["first_dispatch_breakdown_ns"]["worker_init_original_ns"] == 1
@@ -42,6 +60,15 @@ def test_fixture_lineage_breakdown_and_cli_path(tmp_path):
         "submit_to_dispatch_s",
     }
 
+    # Every worker event carries the same batch total and this worker's true
+    # input/result counts; end and ready events also agree with the driver side.
+    for name in WORKER_NAMES:
+        worker_events = [event for event in events if event["name"] == name]
+        assert [(event["worker"], event["worker_sample_count"]) for event in worker_events] == [(0, 2), (1, 3)]
+        assert all(event["batch_sample_count"] == 5 for event in worker_events)
+        if name != "worker_batch_begin":
+            assert [(event["worker"], event["result_count"]) for event in worker_events] == [(0, 2), (1, 3)]
+
     # Full driver reconciliation and the actual subprocess CLI path.
     report = audit.analyze(clock, events)
     assert report["steps"][0]["requests"] == row
@@ -49,7 +76,7 @@ def test_fixture_lineage_breakdown_and_cli_path(tmp_path):
     directory = tmp_path / "run"
     directory.mkdir()
     (directory / "host-clock.json").write_text(json.dumps(clock))
-    payload = "".join(json.dumps(e) + "\n" for e in events)
+    payload = "".join(json.dumps(event) + "\n" for event in events)
     (directory / "events-fixture-00000000.jsonl").write_text(payload)
     loaded_clock, loaded_events = audit.load_run(directory)
     assert audit.analyze(loaded_clock, loaded_events)["steps"][0]["requests"] == row
@@ -59,31 +86,74 @@ def test_fixture_lineage_breakdown_and_cli_path(tmp_path):
         text=True,
     )
     assert cli.returncode == 0, cli.stderr
-
     assert json.loads(cli.stdout)["steps"][0]["requests"] == json.loads(json.dumps(row))
 
 
 def test_reject_lost_request_event():
-    clock, events = build_one_batch_fixture()
-    submit = next(e for e in events if e["name"] == "gen_task_submit")
-    events = [e for e in events if not (e["name"] == "allocator_reply" and e["req"] == 1 and e["turn"] == 0)]
+    _, events = build_one_batch_fixture()
+    events = [
+        event
+        for event in events
+        if not (event["name"] == "allocator_reply" and event["req"] == 1 and event["turn"] == 0)
+    ]
     with pytest.raises(ValueError, match="allocator_reply request/turn coverage mismatch"):
-        analyze_requests(events, {1: submit}, clock["start_mono_ns"])
+        _submit_and_analyze(events)
 
 
 def test_untagged_validation_batches_are_ignored():
     clock, events = build_one_batch_fixture()
-    submit = next(e for e in events if e["name"] == "gen_task_submit")
+    submit = next(event for event in events if event["name"] == "gen_task_submit")
+    identity_fields = ("run_id", "boot_id", "time_namespace", "source", "seq")
     extra = {
         "name": "client_enter",
         "ns": clock["start_mono_ns"] + 999,
         "batch": 99,
         "req": 0,
         "turn": 0,
-        **{k: v for k, v in events[0].items() if k in ("run_id", "boot_id", "time_namespace", "source", "seq")},
+        **{key: value for key, value in events[0].items() if key in identity_fields},
     }
     result = analyze_requests(events + [extra], {1: submit}, clock["start_mono_ns"])
     assert set(result) == {1}
+
+
+@pytest.mark.parametrize("name", WORKER_NAMES)
+def test_reject_missing_worker_event(name):
+    _, events = build_one_batch_fixture()
+    events = [event for event in events if event["name"] != name]
+    with pytest.raises(ValueError, match="worker event coverage mismatch"):
+        _submit_and_analyze(events)
+
+
+@pytest.mark.parametrize("name", ("worker_batch_end", "worker_result_ready"))
+def test_reject_dropped_worker_result(name):
+    _, events = build_one_batch_fixture()
+    _mutate(events, name, worker=1, result_count=2)
+    with pytest.raises(ValueError, match="batch 1 worker 1: .* result count mismatch"):
+        _submit_and_analyze(events)
+
+
+@pytest.mark.parametrize("name", WORKER_NAMES)
+def test_reject_swapped_worker_result_counts(name):
+    _, events = build_one_batch_fixture()
+    _mutate(events, name, worker=0, worker_sample_count=3)
+    _mutate(events, name, worker=1, worker_sample_count=2)
+    with pytest.raises(ValueError, match="batch 1 worker 0: .* worker count mismatch"):
+        _submit_and_analyze(events)
+
+
+def test_reject_incorrect_worker_input_count():
+    _, events = build_one_batch_fixture()
+    _mutate(events, "driver_worker_dispatch", worker=1, sample_count=4)
+    with pytest.raises(ValueError, match="batch 1 worker 1: .* worker count mismatch"):
+        _submit_and_analyze(events)
+
+
+@pytest.mark.parametrize("name", WORKER_NAMES)
+def test_reject_incorrect_batch_total(name):
+    _, events = build_one_batch_fixture()
+    _mutate(events, name, worker=1, batch_sample_count=4)
+    with pytest.raises(ValueError, match="batch 1 worker 1: .* batch count mismatch"):
+        _submit_and_analyze(events)
 
 
 def test_inflight_sweep_keeps_idle_seconds_and_subsecond_precision():

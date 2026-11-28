@@ -228,25 +228,39 @@ class _Recorder:
         return None
 
 
-def _emit_request_lineage(trace, batch_id, sample_count, worker=0):
+def _emit_request_lineage(trace, batch_id, batch_sample_count, worker=0, worker_sample_count=None):
     """Emit the compact request-lineage contract the offline validator consumes.
 
     The real agent loop and LLM server produce these while a generation batch is
     in flight; here they stand in for that expensive dependency so the same
     analyzer can validate the driver's batch/version lineage end to end.
     """
+    if worker_sample_count is None:
+        worker_sample_count = batch_sample_count
+    pid = 11 + worker
+    replica_id = f"r{worker}"
+    worker_counts = {
+        "batch_sample_count": batch_sample_count,
+        "worker_sample_count": worker_sample_count,
+    }
     trace.mark("worker_init_begin", worker=worker, reused=False)
     trace.mark("worker_init_end", worker=worker, reused=False)
-    trace.mark("driver_worker_dispatch", batch=batch_id, worker=worker, sample_count=sample_count)
+    trace.mark(
+        "driver_worker_dispatch",
+        batch=batch_id,
+        worker=worker,
+        sample_count=worker_sample_count,
+        worker_pid=None,
+    )
     trace.mark(
         "worker_batch_begin",
         batch=batch_id,
         worker=worker,
-        worker_pid=11,
-        sample_count=sample_count,
+        worker_pid=pid,
+        **worker_counts,
         reused=False,
     )
-    for req in range(sample_count):
+    for req in range(worker_sample_count):
         common = {
             "batch": batch_id,
             "req": req,
@@ -260,14 +274,36 @@ def _emit_request_lineage(trace, batch_id, sample_count, worker=0):
         trace.mark("client_enter", **common)
         trace.mark("allocator_req", **common)
         trace.mark("allocator_recv", **common)
-        trace.mark("allocator_reply", replica_id="r0", **common)
-        trace.mark("dispatch", replica_id="r0", **common)
+        trace.mark("allocator_reply", replica_id=replica_id, **common)
+        trace.mark("dispatch", replica_id=replica_id, **common)
         trace.mark("client_complete", response_tokens=5 + req, **common)
-        trace.mark("client_reply", replica_id="r0", **common)
-    trace.mark("worker_result_ready", batch=batch_id, worker=worker, sample_count=sample_count)
-    trace.mark("driver_worker_result", batch=batch_id, worker=worker, sample_count=sample_count, ok=True)
-    trace.mark("driver_gathered", batch=batch_id, sample_count=sample_count)
-    trace.mark("batch_concat_end", batch=batch_id, sample_count=sample_count)
+        trace.mark("client_reply", replica_id=replica_id, **common)
+    trace.mark(
+        "worker_batch_end",
+        batch=batch_id,
+        worker=worker,
+        worker_pid=pid,
+        **worker_counts,
+        result_count=worker_sample_count,
+    )
+    trace.mark(
+        "worker_result_ready",
+        batch=batch_id,
+        worker=worker,
+        worker_pid=pid,
+        **worker_counts,
+        result_count=worker_sample_count,
+    )
+    trace.mark(
+        "driver_worker_result",
+        batch=batch_id,
+        worker=worker,
+        sample_count=worker_sample_count,
+        ok=True,
+        worker_pid=None,
+    )
+    trace.mark("driver_gathered", batch=batch_id, sample_count=batch_sample_count)
+    trace.mark("batch_concat_end", batch=batch_id, sample_count=batch_sample_count)
 
 
 SYNC_COUNTER = itertools.count(1)
@@ -284,20 +320,24 @@ def _emit_sync_outer(trace, step, weight_version, target_version):
     sync_id = f"sync-{next(SYNC_COUNTER)}"
     policy = False
     trace.mark("sync_outer_begin", sync_id=sync_id, step=step, backend="nccl", naive=False)
-    trace.mark("kv_cache_release_resume_begin", sync_id=sync_id, step=step,
-               operation="release", rebuild_group_policy=policy)
-    trace.mark("kv_cache_release_resume_end", sync_id=sync_id, step=step,
-               operation="release", rebuild_group_policy=policy)
+    trace.mark(
+        "kv_cache_release_resume_begin", sync_id=sync_id, step=step, operation="release", rebuild_group_policy=policy
+    )
+    trace.mark(
+        "kv_cache_release_resume_end", sync_id=sync_id, step=step, operation="release", rebuild_group_policy=policy
+    )
     trace.mark("prepare_group_begin", sync_id=sync_id, step=step, rebuild_group_policy=policy)
     trace.mark("prepare_group_end", sync_id=sync_id, step=step, rebuild_group_policy=policy)
     trace.mark("transfer_begin", sync_id=sync_id, step=step)
     trace.mark("transfer_end", sync_id=sync_id, step=step)
     trace.mark("teardown_group_begin", sync_id=sync_id, step=step, rebuild_group_policy=policy)
     trace.mark("teardown_group_end", sync_id=sync_id, step=step, rebuild_group_policy=policy)
-    trace.mark("kv_cache_release_resume_begin", sync_id=sync_id, step=step,
-               operation="resume", rebuild_group_policy=policy)
-    trace.mark("kv_cache_release_resume_end", sync_id=sync_id, step=step,
-               operation="resume", rebuild_group_policy=policy)
+    trace.mark(
+        "kv_cache_release_resume_begin", sync_id=sync_id, step=step, operation="resume", rebuild_group_policy=policy
+    )
+    trace.mark(
+        "kv_cache_release_resume_end", sync_id=sync_id, step=step, operation="resume", rebuild_group_policy=policy
+    )
     trace.mark("sync_outer_end", sync_id=sync_id, step=step, backend="nccl", status="ok")
 
 
