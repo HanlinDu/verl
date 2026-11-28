@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import asyncio
+import uuid
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any, AsyncGenerator, Generator
@@ -25,6 +26,7 @@ from verl.single_controller.ray import RayClassWithInitArgs, RayWorkerGroup
 from verl.utils.distributed import initialize_global_process_group_ray
 from verl.utils.import_utils import import_external_libs
 from verl.utils.ray_utils import auto_await
+from verl.utils.unified_trace import current_trace
 from verl.workers.config import CheckpointEngineConfig, HFModelConfig, RolloutConfig
 from verl.workers.rollout import BaseRollout, RolloutReplica, get_rollout_class
 from verl.workers.rollout.utils import ensure_async_iterator
@@ -470,6 +472,18 @@ class CheckpointEngineManager:
         """
         await asyncio.gather(*[r.resume_kv_cache() for r in self.replicas])
 
+    def _rebuild_group_policy(self) -> bool:
+        """Configured ``rebuild_group`` policy for this sync (observation only).
+
+        True means the caller configured first-sync / resize / recovery policy;
+        the registered backend default is ``False`` for every shipped backend
+        (NCCL/HCCL/Kimi/Mooncake). This is read-only and NOT evidence that a
+        collective was actually created or destroyed.
+        """
+        engine_kwargs = getattr(self.config, "engine_kwargs", None) or {}
+        backend_kwargs = engine_kwargs.get(self.backend) or {}
+        return bool(backend_kwargs.get("rebuild_group", False))
+
     @auto_await
     async def update_weights(self, global_steps: int = None):
         """Update weights from actor worker group to rollout replicas.
@@ -477,6 +491,35 @@ class CheckpointEngineManager:
         Args:
             global_steps: The global steps of the actor worker group.
         """
+        # Tracing is observational only: when no recorder is attached, no
+        # trace state is computed and the sync path is unchanged.
+        trace = current_trace()
+        if trace is None:
+            await self._update_weights_impl(global_steps)
+            return
+
+        sync_id = uuid.uuid4().hex
+        step = global_steps
+        backend = self.backend
+        naive = backend == "naive"
+        status = "ok"
+        trace.mark("sync_outer_begin", sync_id=sync_id, step=step, backend=backend, naive=naive)
+        try:
+            await self._update_weights_impl(global_steps, trace=trace, sync_id=sync_id, step=step)
+        except BaseException:
+            status = "error"
+            raise
+        finally:
+            trace.mark("sync_outer_end", sync_id=sync_id, step=step, backend=backend, status=status)
+
+    async def _update_weights_impl(
+        self, global_steps: int = None, *, trace=None, sync_id: str | None = None, step=None
+    ):
+        """The actual sync path, with optional trace marks between real operations."""
+
+        def mark(name, **fields):
+            if trace is not None:
+                trace.mark(name, sync_id=sync_id, step=step, **fields)
 
         # 0. update weights for sync training with colocated actor and rollout
         if self.backend == "naive":
@@ -495,26 +538,38 @@ class CheckpointEngineManager:
             rollout = RayWorkerGroup(worker_handles=workers, ray_cls_with_init=RayClassWithInitArgs(cls=_worker_cls))
         actor_wg = self.actor_wg
 
+        policy = self._rebuild_group_policy()
+
         # 3. release kv_cache before weight sync (weights stay in place)
+        mark("kv_cache_release_resume_begin", operation="release", rebuild_group_policy=policy)
         await self.release_kv_cache_replicas()
+        mark("kv_cache_release_resume_end", operation="release", rebuild_group_policy=policy)
 
         # 4. build process group
+        mark("prepare_group_begin", rebuild_group_policy=policy)
         self.build_process_group(rollout)
+        mark("prepare_group_end", rebuild_group_policy=policy)
 
         # 5. update weights of all workers
+        mark("transfer_begin")
         ray.get(
             actor_wg.update_weights(global_steps=global_steps, mode=self.backend)
             + rollout.update_weights(global_steps=global_steps, mode="receive")
         )
+        mark("transfer_end")
 
         # 6. finalize all workers
+        mark("teardown_group_begin", rebuild_group_policy=policy)
         ray.get(
             actor_wg.execute_checkpoint_engine(["finalize"] * actor_wg.world_size)
             + rollout.execute_checkpoint_engine(["finalize"] * rollout.world_size)
         )
+        mark("teardown_group_end", rebuild_group_policy=policy)
 
         # 7. restore kv_cache after weight sync
+        mark("kv_cache_release_resume_begin", operation="resume", rebuild_group_policy=policy)
         await self.resume_kv_cache_replicas()
+        mark("kv_cache_release_resume_end", operation="resume", rebuild_group_policy=policy)
 
         # 8. resume all unfinished requests for partial rollout
         await self.resume_generation_replicas()

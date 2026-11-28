@@ -28,91 +28,108 @@ from verl.experimental.separation.utils import create_resource_pool_manager, cre
 from verl.trainer.ppo.utils import create_rl_dataset, create_rl_sampler, need_critic, need_reference_policy
 from verl.utils.config import validate_config
 from verl.utils.device import auto_set_device
+from verl.utils.unified_trace import start_driver_trace
 
 
 @ray.remote(num_cpus=10, max_concurrency=100)  # please make sure main_task is not scheduled on head
 class OneStepTaskRunner:
     def run(self, config):
-        # Print the initial configuration. `resolve=True` will evaluate symbolic values.
+        # Earliest driver-observable point: start the monotonic clock in the
+        # Ray task runner that actually drives fit(), not in the Hydra host.
         from pprint import pprint
 
-        from omegaconf import OmegaConf
+        from omegaconf import OmegaConf, open_dict
 
         from verl.utils.fs import copy_to_local
 
-        print(f"TaskRunner hostname: {socket.gethostname()}, PID: {os.getpid()}")
-
-        pprint(OmegaConf.to_container(config, resolve=True))
-
+        # Driver origin: set the clock before any resolution/mutation so the
+        # same process re-attaching via attach_trace(context) keeps this
+        # recorder (context is compared by exact value).
+        trace = start_driver_trace(config)
+        if trace is not None:
+            with open_dict(config):
+                config.trainer.unified_trace.context = dict(trace.context)
         OmegaConf.resolve(config)
+        try:
+            print(f"TaskRunner hostname: {socket.gethostname()}, PID: {os.getpid()}")
 
-        use_hybrid_worker = bool(config.actor_rollout_ref.hybrid_engine) and bool(
-            OmegaConf.select(config, "trainer.dynamic_resize.enable", default=False)
-        )
-        role_worker_mapping, ray_worker_group_cls = create_role_worker_mapping(
-            config, use_hybrid_worker=use_hybrid_worker
-        )
+            pprint(OmegaConf.to_container(config, resolve=True))
 
-        # validate config
-        validate_config(
-            config=config,
-            use_reference_policy=need_reference_policy(config),
-            use_critic=need_critic(config),
-        )
+            use_hybrid_worker = bool(config.actor_rollout_ref.hybrid_engine) and bool(
+                OmegaConf.select(config, "trainer.dynamic_resize.enable", default=False)
+            )
+            role_worker_mapping, ray_worker_group_cls = create_role_worker_mapping(
+                config, use_hybrid_worker=use_hybrid_worker
+            )
 
-        # Download the checkpoint from HDFS to the local machine.
-        # `use_shm` determines whether to use shared memory, which could lead to faster model loading if turned on
-        local_path = copy_to_local(
-            config.actor_rollout_ref.model.path, use_shm=config.actor_rollout_ref.model.get("use_shm", False)
-        )
+            # validate config
+            validate_config(
+                config=config,
+                use_reference_policy=need_reference_policy(config),
+                use_critic=need_critic(config),
+            )
 
-        # Instantiate the tokenizer and processor.
-        from verl.utils import hf_processor, hf_tokenizer
+            # Download the checkpoint from HDFS to the local machine.
+            # `use_shm` determines whether to use shared memory, which could lead to faster model loading if turned on
+            local_path = copy_to_local(
+                config.actor_rollout_ref.model.path, use_shm=config.actor_rollout_ref.model.get("use_shm", False)
+            )
 
-        trust_remote_code = config.data.get("trust_remote_code", False)
-        tokenizer = hf_tokenizer(local_path, trust_remote_code=trust_remote_code)
-        # Used for multimodal LLM, could be None
-        processor = hf_processor(local_path, trust_remote_code=trust_remote_code, use_fast=True)
+            # Instantiate the tokenizer and processor.
+            from verl.utils import hf_processor, hf_tokenizer
 
-        resource_pool_manager = create_resource_pool_manager(
-            config,
-            role_worker_mapping.keys(),
-            use_hybrid_pool=use_hybrid_worker,
-        )
+            trust_remote_code = config.data.get("trust_remote_code", False)
+            tokenizer = hf_tokenizer(local_path, trust_remote_code=trust_remote_code)
+            # Used for multimodal LLM, could be None
+            processor = hf_processor(local_path, trust_remote_code=trust_remote_code, use_fast=True)
 
-        from verl.utils.dataset.rl_dataset import collate_fn
+            resource_pool_manager = create_resource_pool_manager(
+                config,
+                role_worker_mapping.keys(),
+                use_hybrid_pool=use_hybrid_worker,
+            )
 
-        # Create training and validation datasets.
-        train_dataset = create_rl_dataset(
-            config.data.train_files,
-            config.data,
-            tokenizer,
-            processor,
-            max_samples=config.data.get("train_max_samples", -1),
-        )
-        val_dataset = create_rl_dataset(
-            config.data.val_files, config.data, tokenizer, processor, max_samples=config.data.get("val_max_samples", -1)
-        )
-        train_sampler = create_rl_sampler(config.data, train_dataset)
+            from verl.utils.dataset.rl_dataset import collate_fn
 
-        # Initialize the PPO trainer.
-        trainer = OneStepOffRayTrainer(
-            config=config,
-            tokenizer=tokenizer,
-            processor=processor,
-            role_worker_mapping=role_worker_mapping,
-            resource_pool_manager=resource_pool_manager,
-            ray_worker_group_cls=ray_worker_group_cls,
-            train_dataset=train_dataset,
-            val_dataset=val_dataset,
-            collate_fn=collate_fn,
-            train_sampler=train_sampler,
-            device_name=config.trainer.device,
-        )
-        # Initialize the workers of the trainer.
-        trainer.init_workers()
-        # Start the training process.
-        asyncio.run(trainer.fit())
+            # Create training and validation datasets.
+            train_dataset = create_rl_dataset(
+                config.data.train_files,
+                config.data,
+                tokenizer,
+                processor,
+                max_samples=config.data.get("train_max_samples", -1),
+            )
+            val_dataset = create_rl_dataset(
+                config.data.val_files,
+                config.data,
+                tokenizer,
+                processor,
+                max_samples=config.data.get("val_max_samples", -1),
+            )
+            train_sampler = create_rl_sampler(config.data, train_dataset)
+
+            # Initialize the PPO trainer.
+            trainer = OneStepOffRayTrainer(
+                config=config,
+                tokenizer=tokenizer,
+                processor=processor,
+                role_worker_mapping=role_worker_mapping,
+                resource_pool_manager=resource_pool_manager,
+                ray_worker_group_cls=ray_worker_group_cls,
+                train_dataset=train_dataset,
+                val_dataset=val_dataset,
+                collate_fn=collate_fn,
+                train_sampler=train_sampler,
+                device_name=config.trainer.device,
+            )
+            # Initialize the workers of the trainer.
+            trainer.init_workers()
+            # Start the training process.
+            asyncio.run(trainer.fit())
+        finally:
+            # Publish all buffered driver events before the worker runtime is torn down.
+            if trace is not None:
+                trace.flush()
 
 
 @hydra.main(config_path="config", config_name="one_step_off_ppo_trainer", version_base=None)

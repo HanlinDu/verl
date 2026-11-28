@@ -313,6 +313,16 @@ The first batch is generated once on the 2/6 split. After the responses and roll
 
 The restore keeps the configured handoff semantics: `backend: gpu_direct` moves the live actor state without writing or reading a checkpoint, while checkpoint-backed handoff uses a transient checkpoint outside the resumable `global_step_<N>` namespace and removes it before training continues.
 
+### Measuring complete driver steps
+
+For comparable fixed and resizing runs, use the same `trainer.unified_trace.enable=true`
+override and a `trainer.default_local_dir` visible to all participating processes. Events
+are buffered and published under `unified-trace/<run_id>/`. On a CPU, run
+`python scripts/analyze_unified_trace.py <run-directory>` to validate the records and print JSON.
+Compare driver entry to the final step return, not container uptime. Generation can overlap
+the previous update; do not add a whole batch's generation to its consumer step. Update
+call latency is not per-device kernel time. The host exit status remains an independent check.
+
 ## Functional Support
 
 | Category           | Support Situation                                                                                               |

@@ -188,6 +188,13 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
         self._latest_resize_budget_metrics: dict[str, float | str | int] = self._default_resize_budget_metrics()
         self._latest_resize_handoff_metrics: dict[str, float | str | int] = self._default_resize_handoff_metrics()
         self._latest_gpu_direct_resize_metrics: dict[str, float | str | int] = {}
+        from verl.utils.unified_trace import current_trace
+
+        self._trace = current_trace()
+        self._trace_rollout_version = 0
+        self._trace_actor_version = 0
+        self._trace_batch_id = 0
+        self._trace_active_batch = 0
 
     @staticmethod
     def _cfg_to_plain_dict(cfg) -> dict[str, Any]:
@@ -1318,6 +1325,22 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
             return metrics
 
         switch_start = time.perf_counter()
+        _trace = getattr(self, "_trace", None)
+        if _trace is not None:
+            _switch_source = (
+                "startup_restore" if getattr(self, "_startup_fused_first_batch_pending", False) else "scheduled"
+            )
+            _from_actor = self._active_actor_size()
+            _from_rollout = self._active_rollout_size()
+            _trace.mark(
+                "resize_switch_begin",
+                step=self.global_steps,
+                from_actor=_from_actor,
+                from_rollout=_from_rollout,
+                to_actor=actor_target,
+                to_rollout=rollout_target,
+                switch_kind=_switch_source,
+            )
         gpu_direct = self._gpu_direct_actor_model_resize_enabled()
         if gpu_direct:
             # The training state moves GPU-to-GPU inside the rebuild; nothing is written to or read from
@@ -1366,6 +1389,10 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
 
         with marked_timer("dynamic_resize_update_weights", self.timing_raw, color="green"):
             await self.checkpoint_manager.update_weights(self.global_steps)
+        # The switch re-synced the live actor weights onto the rebuilt rollout;
+        # record it so a following deferred submit reports the actual version.
+        if getattr(self, "_trace", None) is not None:
+            self._trace_rollout_version = getattr(self, "_trace_actor_version", 0)
 
         self._active_dynamic_resize_topology = {"actor_size": actor_target, "rollout_size": rollout_target}
         # After the handoff-session metrics, which carry defaults for these keys.
@@ -1386,6 +1413,17 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
         if self._resize_controller is not None:
             snapshot = self._resize_controller.mark_resize_applied(step=self.global_steps, action=required_action)
             metrics.update(self._build_resize_control_metrics(snapshot))
+        if _trace is not None:
+            _trace.mark(
+                "resize_switch_end",
+                step=self.global_steps,
+                from_actor=_from_actor,
+                from_rollout=_from_rollout,
+                to_actor=actor_target,
+                to_rollout=rollout_target,
+                switch_kind=_switch_source,
+                success=True,
+            )
         return metrics
 
     async def _maybe_dynamic_resize(self) -> dict[str, float | str | int]:
@@ -1406,6 +1444,18 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
             gate_pass, required_action, gate_metrics = self._gate_dynamic_resize_schedule_item(item)
             metrics.update(gate_metrics)
             if not gate_pass:
+                _trace = getattr(self, "_trace", None)
+                if _trace is not None:
+                    _target_actor, _target_rollout = self._dynamic_resize_target_sizes(item)
+                    _trace.mark(
+                        "resize_proposal",
+                        step=self.global_steps,
+                        target_actor=_target_actor,
+                        target_rollout=_target_rollout,
+                        required_action=str(required_action),
+                        decision="rejected",
+                        reason="gate",
+                    )
                 logger.info(
                     "[one-step-off][resize][gate] skip scheduled resize: step=%s required_action=%s",
                     self.global_steps,
@@ -1414,6 +1464,18 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
                 continue
 
             if required_action == ACTION_HOLD:
+                _trace = getattr(self, "_trace", None)
+                if _trace is not None:
+                    _target_actor, _target_rollout = self._dynamic_resize_target_sizes(item)
+                    _trace.mark(
+                        "resize_proposal",
+                        step=self.global_steps,
+                        target_actor=_target_actor,
+                        target_rollout=_target_rollout,
+                        required_action=str(required_action),
+                        decision="hold",
+                        reason="schedule_hold",
+                    )
                 metrics.update({"resize/schedule_applied": 1.0, "resize/pending_resource_switch": 0.0})
                 if self._resize_controller is not None:
                     snapshot = self._resize_controller.mark_resize_applied(
@@ -1423,10 +1485,34 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
                 continue
 
             if self._dynamic_resize_hard_switch_enabled():
+                _trace = getattr(self, "_trace", None)
+                if _trace is not None:
+                    _target_actor, _target_rollout = self._dynamic_resize_target_sizes(item)
+                    _trace.mark(
+                        "resize_proposal",
+                        step=self.global_steps,
+                        target_actor=_target_actor,
+                        target_rollout=_target_rollout,
+                        required_action=str(required_action),
+                        decision="accepted",
+                        reason="hard_switch",
+                    )
                 metrics.update(await self._apply_dynamic_resize_hard_switch(item=item, required_action=required_action))
                 continue
 
             reason = "dynamic_resize_hard_switch_disabled"
+            _trace = getattr(self, "_trace", None)
+            if _trace is not None:
+                _target_actor, _target_rollout = self._dynamic_resize_target_sizes(item)
+                _trace.mark(
+                    "resize_proposal",
+                    step=self.global_steps,
+                    target_actor=_target_actor,
+                    target_rollout=_target_rollout,
+                    required_action=str(required_action),
+                    decision="rejected",
+                    reason=reason,
+                )
             metrics.update(
                 {
                     "resize/schedule_applied": 0.0,
@@ -1657,10 +1743,15 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
             for batch_dict in iterator:
                 yield epoch, batch_dict
 
-    async def _async_gen_next_batch(self, continuous_iterator):
+    async def _async_gen_next_batch(self, continuous_iterator, *, batch_id=None, weight_version=None):
         """
         Call parameter synchronization and asynchronous sequence generation.
+        Optional identity arguments are captured at submit time for tracing.
         """
+        if batch_id is None:
+            batch_id = getattr(self, "_trace_batch_id", 0)
+        if weight_version is None:
+            weight_version = getattr(self, "_trace_rollout_version", 0)
         try:
             epoch, batch_dict = next(continuous_iterator)
         except StopIteration:
@@ -1682,11 +1773,26 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
 
         # pass global_steps to trace
         gen_batch.meta_info["global_steps"] = self.global_steps
+        if getattr(self, "_trace", None) is not None:
+            gen_batch.meta_info["unified_trace"] = {
+                "batch": batch_id,
+                "sample_count": int(self.config.data.train_batch_size) * int(self.config.actor_rollout_ref.rollout.n),
+            }
         gen_batch_output = gen_batch.repeat(repeat_times=self.config.actor_rollout_ref.rollout.n, interleave=True)
 
         # async generation
+        if getattr(self, "_trace", None) is not None:
+            self._trace.mark("gen_batch_begin", step=self.global_steps, batch=batch_id, weight_version=weight_version)
         with marked_timer("generate_async", timing_raw, color="purple"):
             gen_batch_output = await self.async_rollout_manager.generate_sequences(gen_batch_output)
+        if getattr(self, "_trace", None) is not None:
+            self._trace.mark(
+                "gen_batch_end",
+                step=self.global_steps,
+                batch=batch_id,
+                weight_version=weight_version,
+                returned_samples=len(gen_batch_output),
+            )
 
         # repeat to align with repeated responses in rollout
         batch = batch.repeat(repeat_times=self.config.actor_rollout_ref.rollout.n, interleave=True)
@@ -1733,8 +1839,27 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
             "rollout_pool": {"mode": "split", "from_pool": "shared_pool", "index": 1, "size": [4, 4]},
             "release_old": False,
         }
+        if getattr(self, "_trace", None) is not None:
+            self._trace.mark(
+                "startup_restore_begin",
+                step=self.global_steps,
+                batch=self._trace_active_batch,
+                from_split=[self._active_actor_size(), self._active_rollout_size()],
+                to_split=[4, 4],
+                expected=True,
+            )
         with marked_timer("startup_fused_restore", timing_raw):
             restore_metrics = await self._apply_dynamic_resize_hard_switch(item=restore, required_action="expand_train")
+        if getattr(self, "_trace", None) is not None:
+            self._trace.mark(
+                "startup_restore_end",
+                step=self.global_steps,
+                batch=self._trace_active_batch,
+                from_split=[2, 6],
+                to_split=[4, 4],
+                expected=True,
+                success=restore_metrics.get("resize/hard_switch_success") == 1.0,
+            )
         if restore_metrics.get("resize/hard_switch_success") != 1.0:
             raise RuntimeError("startup-fused first batch failed to restore the actor/rollout split")
         if (self._active_actor_size(), self._active_rollout_size()) != (4, 4):
@@ -1756,6 +1881,7 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
         The light-weight advantage computation is done on the driver process.
         """
 
+        _fit_begin_ns = time.monotonic_ns()
         from verl.utils.tracking import Tracking
 
         self.logger = Tracking(
@@ -1792,6 +1918,24 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
         self.last_val_metrics = None
         self.max_steps_duration = 0
 
+        if getattr(self, "_trace", None) is not None:
+            scheduled = [
+                {"step": int(item.get("step", -1)), "action": str(item.get("action", "resize"))}
+                for item in self._normalize_dynamic_resize_schedule()
+            ]
+            self._trace.mark(
+                "fit_begin",
+                ns=_fit_begin_ns,
+                expected_first_step=self.global_steps,
+                expected_final_step=self.total_training_steps,
+                resume_global_step=self.global_steps - 1,
+                total_training_steps=self.total_training_steps,
+                critic_warmup=int(self.config.trainer.get("critic_warmup", 0) or 0),
+                startup_restore_expected=bool(self._startup_fused_first_batch_pending),
+                scheduled_proposals=scheduled,
+                expected_requests=int(self.config.data.train_batch_size) * int(self.config.actor_rollout_ref.rollout.n),
+            )
+
         self.prev_step_profile = False
         self.curr_step_profile = (
             self.global_steps in self.config.global_profiler.steps
@@ -1803,11 +1947,54 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
         # across epoch iterator
         continuous_iterator = self._create_continuous_iterator()
         # Start the first asynchronous generation task.
-        batch_data_future = asyncio.create_task(self._async_gen_next_batch(continuous_iterator))
+        self._trace_rollout_version = 0
+        self._trace_actor_version = 0
+        self._trace_batch_id = 0
+        _trace = getattr(self, "_trace", None)
+        self._trace_batch_id = getattr(self, "_trace_batch_id", 0) + 1
+        initial_batch_id = self._trace_batch_id
+        self._trace_active_batch = initial_batch_id
+        if _trace is not None:
+            _trace.mark(
+                "gen_task_submit",
+                batch=initial_batch_id,
+                step=self.global_steps - 1,
+                weight_version=0,
+                submit_path="initial",
+                expected_requests=int(self.config.data.train_batch_size) * int(self.config.actor_rollout_ref.rollout.n),
+            )
+            batch_data_future = asyncio.create_task(
+                self._async_gen_next_batch(continuous_iterator, batch_id=initial_batch_id, weight_version=0)
+            )
+        else:
+            batch_data_future = asyncio.create_task(self._async_gen_next_batch(continuous_iterator))
         while batch_data_future is not None:
+            _trace = getattr(self, "_trace", None)
+            _step = self.global_steps
+            # The batch consumed this step is the one assigned by the previous submit.
+            _entry_batch = getattr(self, "_trace_batch_id", 0)
+            self._trace_active_batch = _entry_batch
+            if _trace is not None:
+                _trace.mark("step_begin", step=_step, epoch=getattr(self, "epoch", 0), batch=_entry_batch)
             batch_data_future = await self.fit_step(batch_data_future, continuous_iterator)
             if self.is_last_step:
+                _complete_ns = time.monotonic_ns()
+                if _trace is not None:
+                    _trace.mark(
+                        "step_complete",
+                        ns=_complete_ns,
+                        step=_step,
+                        epoch=getattr(self, "epoch", 0),
+                        batch=_entry_batch,
+                    )
+                    _trace.mark(
+                        "training_complete", ns=_complete_ns, step=_step, expected_final_step=self.total_training_steps
+                    )
+                    _trace.flush()
                 return
+            if _trace is not None:
+                _trace.mark("step_complete", step=_step, epoch=getattr(self, "epoch", 0), batch=_entry_batch)
+                _trace.flush()
 
     async def fit_step(self, batch_data_future, continuous_iterator):
         """
@@ -1827,6 +2014,8 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
         self.future_reward = None
         self.reward_tensor = None
         self.reward_extra_infos_dict = {}
+        _step = self.global_steps
+        self._trace_active_batch = getattr(self, "_trace_batch_id", 0)
 
         self._fit_prepare_step()
         self._fit_start_profile()
@@ -1870,18 +2059,51 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
         self._fit_experimental(batch)
         self.metrics.update(await self._maybe_dynamic_resize())
         if batch_data_future is None and not self.is_last_step:
-            batch_data_future = asyncio.create_task(self._async_gen_next_batch(continuous_iterator))
+            self._trace_batch_id = getattr(self, "_trace_batch_id", 0) + 1
+            next_batch_id = self._trace_batch_id
+            if getattr(self, "_trace", None) is not None:
+                self._trace.mark(
+                    "gen_task_submit",
+                    batch=next_batch_id,
+                    step=_step,
+                    weight_version=self._trace_rollout_version,
+                    submit_path="deferred_next",
+                    expected_requests=int(self.config.data.train_batch_size)
+                    * int(self.config.actor_rollout_ref.rollout.n),
+                )
+                batch_data_future = asyncio.create_task(
+                    self._async_gen_next_batch(
+                        continuous_iterator, batch_id=next_batch_id, weight_version=self._trace_rollout_version
+                    )
+                )
+            else:
+                batch_data_future = asyncio.create_task(self._async_gen_next_batch(continuous_iterator))
             await asyncio.sleep(0)
         self._fit_postprocess_step()
-
         return batch_data_future
 
     async def _fit_generate(self, batch_data_future, continuous_iterator):
         metrics = self.metrics
         timing_raw = self.timing_raw
+        _trace = getattr(self, "_trace", None)
 
         with marked_timer("gen", timing_raw, color="red"):
+            if _trace is not None:
+                _trace.mark(
+                    "train_need_batch",
+                    step=self.global_steps,
+                    batch=self._trace_active_batch,
+                    expected_requests=int(self.config.data.train_batch_size)
+                    * int(self.config.actor_rollout_ref.rollout.n),
+                )
             _metrics, _timing_raw, epoch, batch, future_reward = await batch_data_future
+            if _trace is not None:
+                _trace.mark(
+                    "train_batch_ready",
+                    step=self.global_steps,
+                    batch=self._trace_active_batch,
+                    got_samples=len(batch),
+                )
             batch.meta_info["temperature"] = self.config.actor_rollout_ref.rollout.temperature
             timing_raw.update(batch.meta_info["timing"])
             timing_raw.update(_timing_raw)
@@ -1892,9 +2114,35 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
         with marked_timer("sync_rollout_weights", timing_raw, color="purple"):
             self._fit_update_weights()
 
-        # async next generation
-        if not self.is_last_step and not self._should_defer_next_rollout_for_resize():
-            batch_data_future = asyncio.create_task(self._async_gen_next_batch(continuous_iterator))
+        # async next generation (the defer switch only applies before the last step)
+        defer = self._should_defer_next_rollout_for_resize() if not self.is_last_step else False
+        if _trace is not None and not self.is_last_step:
+            _trace.mark(
+                "rollout_defer_decision",
+                step=self.global_steps,
+                defer=bool(defer),
+                reason="scheduled_hard_switch" if defer else "no_deferred_switch",
+            )
+        if not self.is_last_step and not defer:
+            self._trace_batch_id = getattr(self, "_trace_batch_id", 0) + 1
+            next_batch_id = self._trace_batch_id
+            if _trace is not None:
+                _trace.mark(
+                    "gen_task_submit",
+                    batch=next_batch_id,
+                    step=self.global_steps,
+                    weight_version=self._trace_rollout_version,
+                    submit_path="async_next",
+                    expected_requests=int(self.config.data.train_batch_size)
+                    * int(self.config.actor_rollout_ref.rollout.n),
+                )
+                batch_data_future = asyncio.create_task(
+                    self._async_gen_next_batch(
+                        continuous_iterator, batch_id=next_batch_id, weight_version=self._trace_rollout_version
+                    )
+                )
+            else:
+                batch_data_future = asyncio.create_task(self._async_gen_next_batch(continuous_iterator))
             await asyncio.sleep(0)
         else:
             batch_data_future = None

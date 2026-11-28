@@ -66,6 +66,13 @@ from verl.utils.tokenizer import (
 )
 from verl.utils.tokenizer.chat_template import apply_chat_template, initialize_system_prompt, initialize_turn_separator
 from verl.utils.tokenizer.continuous_token_wiring import create_continuous_token_builder
+from verl.utils.unified_trace import attach_trace, current_trace
+from verl.utils.unified_trace_request import (
+    batch_identity,
+    reset_request_scope,
+    set_request_scope,
+    trace_context,
+)
 from verl.workers.config import (
     HFModelConfig,
     RolloutConfig,
@@ -500,11 +507,26 @@ class AgentLoopWorker:
         llm_client: LLMServerClient,
         teacher_client: dict[str, LLMServerClient] = None,
         reward_loop_worker_handles: list[ray.actor.ActorHandle] = None,
+        worker_index: int = -1,
     ):
         self.config = config
         self.llm_client = llm_client
         self.teacher_client = teacher_client
         self.reward_loop_worker_handles = reward_loop_worker_handles
+        self._worker_index = int(worker_index)
+        self._batch_count = 0
+        previous_trace = current_trace()
+        context = trace_context(config)
+        self._trace = attach_trace(context) if context is not None else previous_trace
+        self._worker_reused = previous_trace is not None and (context is None or previous_trace.context == context)
+        if self._trace is not None:
+            self._trace.mark(
+                "worker_init_begin",
+                batch=None,
+                worker=self._worker_index,
+                worker_pid=os.getpid(),
+                reused=self._worker_reused,
+            )
 
         rollout_config, model_config = config.actor_rollout_ref.rollout, config.actor_rollout_ref.model
         self.rollout_config: RolloutConfig = omega_conf_to_dataclass(rollout_config)
@@ -554,6 +576,15 @@ class AgentLoopWorker:
             trace_config.get("token2text", False),
             trace_config.get("max_samples_per_step_per_worker", None),
         )
+        if self._trace is not None:
+            self._trace.mark(
+                "worker_init_end",
+                batch=None,
+                worker=self._worker_index,
+                worker_pid=os.getpid(),
+                reused=self._worker_reused,
+            )
+            self._trace.flush()
 
     def _get_mm_processor_kwargs(self, audio_data: Optional[list[Any]] = None) -> dict[str, Any]:
         """Return multimodal processor kwargs with audio sampling-rate defaults."""
@@ -564,7 +595,7 @@ class AgentLoopWorker:
                 mm_processor_kwargs["sampling_rate"] = int(sampling_rate)
         return mm_processor_kwargs
 
-    async def generate_sequences(self, batch: DataProto) -> DataProto:
+    async def generate_sequences(self, batch: DataProto, *, chunk_offset: int = 0) -> DataProto:
         """Generate sequences from agent loop.
 
         Args:
@@ -587,6 +618,21 @@ class AgentLoopWorker:
         """
         config = self.rollout_config
         validate = batch.meta_info.get("validate", False)
+        trace = self._trace
+        identity = batch_identity(batch.meta_info, len(batch), strict=trace is not None)
+        if identity is None:
+            trace = None
+        else:
+            batch_id, sample_count = identity
+        if trace is not None:
+            trace.mark(
+                "worker_batch_begin",
+                batch=batch_id,
+                worker=self._worker_index,
+                worker_pid=os.getpid(),
+                sample_count=sample_count,
+                reused=self._worker_reused,
+            )
         sampling_params = dict(
             temperature=config.temperature,
             top_p=config.top_p,
@@ -615,6 +661,7 @@ class AgentLoopWorker:
             index = batch.non_tensor_batch["index"]
         else:
             index = np.arange(len(batch))
+        priority_values = batch.non_tensor_batch.get("priority")
 
         max_samples_per_worker = RolloutTraceConfig.get_instance().max_samples_per_step_per_worker
 
@@ -646,16 +693,56 @@ class AgentLoopWorker:
             sample_sampling_params = dict(sampling_params)
             if not validate and per_sample_do_sample is not None and not bool(per_sample_do_sample[i]):
                 apply_greedy_sampling_params(sample_sampling_params)
+            request_scope = None
+            if trace is not None:
+                priority_value = priority_values[i] if priority_values is not None else 0
+                request_scope = {
+                    "batch": batch_id,
+                    "worker": self._worker_index,
+                    "req": chunk_offset + i,
+                    "sample_index": int(trajectory_info[i]["sample_index"]),
+                    "rollout_n": int(trajectory_info[i]["rollout_n"]),
+                    "priority": int(priority_value),
+                    "turn": -1,
+                    "prompt_tokens": None,
+                    "response_tokens": None,
+                    "replica_id": None,
+                }
             tasks.append(
                 asyncio.create_task(
-                    self._run_agent_loop(sample_sampling_params, trajectory_info[i], trace=trace_this_sample, **kwargs)
+                    self._run_agent_loop(
+                        sample_sampling_params,
+                        trajectory_info[i],
+                        trace=trace_this_sample,
+                        request_scope=request_scope,
+                        **kwargs,
+                    )
                 )
             )
         outputs = await asyncio.gather(*tasks)
-
+        if trace is not None:
+            trace.mark(
+                "worker_batch_end",
+                batch=batch_id,
+                worker=self._worker_index,
+                worker_pid=os.getpid(),
+                sample_count=sample_count,
+                result_count=len(outputs),
+            )
+            trace.flush()
         output = self._postprocess(
             outputs, input_non_tensor_batch=batch.non_tensor_batch, validate=batch.meta_info.get("validate", False)
         )
+        if trace is not None:
+            trace.mark(
+                "worker_result_ready",
+                batch=batch_id,
+                worker=self._worker_index,
+                worker_pid=os.getpid(),
+                sample_count=sample_count,
+                result_count=len(output),
+            )
+            trace.flush()
         return output
 
     async def _run_agent_loop(
@@ -665,33 +752,38 @@ class AgentLoopWorker:
         *,
         agent_name: str,
         trace: bool = True,
+        request_scope: dict[str, Any] | None = None,
         **kwargs,
     ) -> _InternalAgentLoopOutput:
-        with rollout_trace_attr(
-            step=trajectory["step"],
-            sample_index=trajectory["sample_index"],
-            rollout_n=trajectory["rollout_n"],
-            validate=trajectory["validate"],
-            name="agent_loop",
-            trace=trace,
-        ):
-            assert agent_name in _agent_loop_registry, (
-                f"Agent loop {agent_name} not registered, registered agent loops: {_agent_loop_registry.keys()}"
-            )
-
-            agent_loop_config = _agent_loop_registry[agent_name]
-            agent_loop = hydra.utils.instantiate(
-                config=agent_loop_config,
-                trainer_config=DictConfigWrap(config=self.config),
-                server_manager=self.llm_client,
-                tokenizer=self.tokenizer,
-                processor=self.processor,
-                dataset_cls=self.dataset_cls,
-                data_config=DictConfigWrap(self.config.data),
-                tools=ToolListWrap(self.tools),
-            )
-            output: AgentLoopOutput = await agent_loop.run(sampling_params, **kwargs)
-            return await self._agent_loop_postprocess(output, trajectory["validate"], **kwargs)
+        scope_token = set_request_scope(request_scope) if request_scope is not None else None
+        try:
+            with rollout_trace_attr(
+                step=trajectory["step"],
+                sample_index=trajectory["sample_index"],
+                rollout_n=trajectory["rollout_n"],
+                validate=trajectory["validate"],
+                name="agent_loop",
+                trace=trace,
+            ):
+                assert agent_name in _agent_loop_registry, (
+                    f"Agent loop {agent_name} not registered, registered agent loops: {_agent_loop_registry.keys()}"
+                )
+                agent_loop_config = _agent_loop_registry[agent_name]
+                agent_loop = hydra.utils.instantiate(
+                    config=agent_loop_config,
+                    trainer_config=DictConfigWrap(config=self.config),
+                    server_manager=self.llm_client,
+                    tokenizer=self.tokenizer,
+                    processor=self.processor,
+                    dataset_cls=self.dataset_cls,
+                    data_config=DictConfigWrap(self.config.data),
+                    tools=ToolListWrap(self.tools),
+                )
+                output: AgentLoopOutput = await agent_loop.run(sampling_params, **kwargs)
+                return await self._agent_loop_postprocess(output, trajectory["validate"], **kwargs)
+        finally:
+            if scope_token is not None:
+                reset_request_scope(scope_token)
 
     def _pad_token_ids(
         self,
@@ -1167,7 +1259,7 @@ class AgentLoopManager:
         self.llm_client = llm_client
         self.teacher_client = teacher_client
         self.reward_loop_worker_handles = reward_loop_worker_handles
-
+        self._trace = current_trace()
         if not hasattr(self, "agent_loop_workers_class"):
             self.agent_loop_workers_class = ray.remote(AgentLoopWorker)
 
@@ -1187,19 +1279,22 @@ class AgentLoopManager:
         for i in range(num_workers):
             # Round-robin scheduling over the all nodes
             node_id = node_ids[i % len(node_ids)]
-            self.agent_loop_workers.append(
-                self.agent_loop_workers_class.options(
-                    name=f"agent_loop_worker_{i}" + f"_{uuid4().hex[:8]}",
-                    scheduling_strategy=ray.util.scheduling_strategies.NodeAffinitySchedulingStrategy(
-                        node_id=node_id, soft=True
-                    ),
-                ).remote(
-                    self.config,
-                    self.llm_client,
-                    self.teacher_client,
-                    self.reward_loop_worker_handles,
-                )
+            kwargs = {"worker_index": i} if self._trace is not None else {}
+            worker = self.agent_loop_workers_class.options(
+                name=f"agent_loop_worker_{i}" + f"_{uuid4().hex[:8]}",
+                scheduling_strategy=ray.util.scheduling_strategies.NodeAffinitySchedulingStrategy(
+                    node_id=node_id, soft=True
+                ),
+            ).remote(
+                self.config,
+                self.llm_client,
+                self.teacher_client,
+                self.reward_loop_worker_handles,
+                **kwargs,
             )
+            if self._trace is not None:
+                worker._trace_worker_index = i
+            self.agent_loop_workers.append(worker)
 
     @auto_await
     @SkipManager.annotate(role="rollout")
@@ -1212,6 +1307,13 @@ class AgentLoopManager:
         Returns:
             DataProto: Output batch.
         """
+        trace = self._trace
+        identity = batch_identity(prompts.meta_info, len(prompts), strict=trace is not None)
+        if identity is None:
+            trace = None
+        else:
+            batch_id, sample_count = identity
+
         # Attach per-sample priority to the batch (like ``uid``) so each sample gets
         # a globally-unique priority that flows to vLLM request scheduling. Assigned
         # before chunking so chunks own disjoint ranges without per-worker offsets.
@@ -1219,14 +1321,53 @@ class AgentLoopManager:
             prompts.non_tensor_batch["priority"] = np.arange(len(prompts), dtype=np.int64)
 
         chunkes = prompts.chunk(len(self.agent_loop_workers))
-        outputs = await asyncio.gather(
+        offsets = []
+        offset = 0
+        for chunk in chunkes:
+            offsets.append(offset)
+            offset += len(chunk)
+        if trace is not None:
+            for worker, chunk in zip(self.agent_loop_workers, chunkes, strict=True):
+                trace.mark(
+                    "driver_worker_dispatch",
+                    batch=batch_id,
+                    worker=getattr(worker, "_trace_worker_index", None),
+                    sample_count=len(chunk),
+                    worker_pid=None,
+                )
+
+        async def run_worker(worker, chunk, chunk_offset):
+            if trace is not None:
+                result = await worker.generate_sequences.remote(chunk, chunk_offset=chunk_offset)
+            else:
+                result = await worker.generate_sequences.remote(chunk)
+            if trace is not None:
+                trace.mark(
+                    "driver_worker_result",
+                    batch=batch_id,
+                    worker=getattr(worker, "_trace_worker_index", None),
+                    sample_count=len(result),
+                    ok=True,
+                    worker_pid=None,
+                )
+            return result
+
+        results = await asyncio.gather(
             *[
-                worker.generate_sequences.remote(chunk)
-                for worker, chunk in zip(self.agent_loop_workers, chunkes, strict=True)
+                run_worker(worker, chunk, chunk_offset)
+                for worker, chunk, chunk_offset in zip(self.agent_loop_workers, chunkes, offsets, strict=True)
             ]
         )
+        outputs = results
+        if trace is not None:
+            trace.mark("driver_gathered", batch=batch_id, sample_count=sum(len(r) for r in outputs))
         output = DataProto.concat(outputs)
-
+        if trace is not None:
+            trace.mark("batch_concat_end", batch=batch_id, sample_count=len(output))
+            trace.flush()
+            load_balancer = getattr(self.llm_client, "_load_balancer", None)
+            if load_balancer is not None:
+                await load_balancer.flush_trace.remote()
         # calculate performance metrics
         metrics = [output.meta_info.pop("metrics") for output in outputs]  # List[List[Dict[str, str]]]
         timing = self._performance_metrics(metrics, output)
