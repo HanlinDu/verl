@@ -327,6 +327,11 @@ rows this worker received (`worker_sample_count`) and returned (`result_count`).
 checker compares each worker with its own dispatch and distinct samples, not LLM turns.
 Old worker records with only `sample_count` do not prove the received count by themselves.
 
+To keep the agent-loop worker pool unchanged across a scheduled hybrid switch, add
+`+actor_rollout_ref.rollout.agent.reuse_on_resize=true`. It defaults to false (kill and recreate); true
+requires a quiescent rollout, the same manager, load balancer and worker actors, and otherwise stops the
+run. It is unsupported with a non-hybrid engine.
+
 ## Functional Support
 
 | Category           | Support Situation                                                                                               |

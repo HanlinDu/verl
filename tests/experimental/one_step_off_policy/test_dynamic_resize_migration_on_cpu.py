@@ -233,7 +233,12 @@ def test_replicated_restore_uses_checkpoint_extra_without_touching_optimizer(tmp
 
 
 def test_quiesce_failure_stops_before_workers_are_destroyed():
-    cls = _load_methods(TRAINER, "OneStepOffRayTrainer", {"_destroy_dynamic_resize_runtime"})
+    cls = _load_methods(
+        TRAINER,
+        "OneStepOffRayTrainer",
+        {"_destroy_dynamic_resize_runtime", "_reuse_agent_loop_workers"},
+        OmegaConf=OmegaConf,
+    )
     trainer = cls()
     trainer.checkpoint_manager = SimpleNamespace(
         abort_replicas=AsyncMock(side_effect=RuntimeError("inflight rollout")), sleep_replicas=AsyncMock()

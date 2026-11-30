@@ -386,7 +386,7 @@ and no reconnect, and `rebuild_hybrid_runtime` is a diff rather than a rebuild:
 
 * `LLMServerManager.retire_hybrid_replicas_below(physical_rank, dormant)` -- called before the training side allocates on those GPUs; removes the affected servers from the load balancer and either sleeps them (`_sleep_replicas`: abort -> `replica.sleep(force=True)` -> park in `_dormant_replicas`) or shuts them down (`_shutdown_replicas`).
 * `plan_hybrid_replica_reuse(live, new_workers, start_rank, replica_world_size, dormant)` (pure, CPU-tested) -- for every new GPU pair: **keep** if a live replica with the same `replica_rank`, the same worker handles and live servers sits there; **wake** if a dormant replica with the same `replica_rank` and workers sits there; otherwise **launch**. Live replicas outside the new range are retired (normally already done in step 1); dormant ones outside the range stay asleep.
-* `rebuild_hybrid_runtime` executes the plan: kept replicas only update `worker_group_rank`, woken ones run `wake_up()` (weights + KV cache re-allocated, prefix cache reset) concurrently with the `init_hybrid` of launched ones; the load balancer gets `add_servers`; the agent-loop manager is recreated. The old kill-everything path remains as `_rebuild_hybrid_runtime_from_scratch` for trtllm.
+* `rebuild_hybrid_runtime` executes the plan: kept replicas only update `worker_group_rank`, woken ones run `wake_up()` (weights + KV cache re-allocated, prefix cache reset) concurrently with the `init_hybrid` of launched ones; the load balancer gets `add_servers`; the agent-loop manager is recreated unless `actor_rollout_ref.rollout.agent.reuse_on_resize=true` (see below). The old kill-everything path remains as `_rebuild_hybrid_runtime_from_scratch` for trtllm.
 
 **Dormant replicas and the pre-launched pool.** `handoff.dormant_rollout_replicas` (default `true`)
 requires vLLM with `enable_sleep_mode=true` (`supports_dormant_replicas()`); otherwise the manager logs a
@@ -414,7 +414,23 @@ What a switch keeps and what it rebuilds:
 | vLLM KV cache | kept on surviving replicas; freed on sleep, re-allocated on wake |
 | load balancer | kept, servers added / removed in place |
 | weight-sync NCCL group (checkpoint engine) | recreated with a fresh group name; `rebuild_group=True` from then on |
-| agent-loop workers | recreated |
+| agent-loop workers | recreated (default); with `actor_rollout_ref.rollout.agent.reuse_on_resize=true`, kept only after quiescence and exact manager / load-balancer / worker identity validation |
+
+`actor_rollout_ref.rollout.agent.reuse_on_resize` (default `false`) controls only the agent-loop worker pool
+in this hybrid hard-switch path. With the default, the resize kills the old workers and calls
+`_init_agent_loop_manager()` exactly as before; no extra validation or RPC runs. Set it to `true` to keep
+the same manager, the same `GlobalRequestLoadBalancer` actor and the exact worker actors after a
+quiescent resize. The trainer captures those handles before the switch and checks them against the live
+manager and load balancer after `rebuild_hybrid_runtime`; a missing, replaced or extra actor stops the
+run instead of creating a second manager or routing through a replacement balancer.
+This flag is unsupported with `hybrid_engine=false`, non-quiescent rollout replicas or a missing manager;
+those cases fail closed. It does not change replica reuse, the weight-sync group, or the training/dispatch
+boundary. Example:
+
+```bash
+bash verl/experimental/one_step_off_policy/shell/run_dynamic_resize.sh \
+  +actor_rollout_ref.rollout.agent.reuse_on_resize=true
+```
 
 ## Process groups and DTensor caches across resizes
 

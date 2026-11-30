@@ -78,6 +78,10 @@ class AgentLoopConfig(BaseConfig):
     # Security: This class will be dynamically imported via importlib. Only use trusted class paths.
     agent_loop_manager_class: Optional[str] = None
 
+    # Keep the exact AgentLoopWorker pool across a hybrid dynamic resize instead of
+    # killing and recreating it. Default off preserves the baseline path.
+    reuse_on_resize: bool = False
+
 
 @dataclass
 class TraceConfig(BaseConfig):

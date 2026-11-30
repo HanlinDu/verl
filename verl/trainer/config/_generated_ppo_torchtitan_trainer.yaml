@@ -308,6 +308,7 @@ actor_rollout_ref:
         _target_: verl.workers.config.CustomAsyncServerConfig
         path: null
         name: null
+      reuse_on_resize: false
     checkpoint_engine:
       _target_: verl.workers.config.CheckpointEngineConfig
       backend: naive

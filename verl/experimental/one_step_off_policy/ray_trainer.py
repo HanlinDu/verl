@@ -26,6 +26,7 @@ import shutil
 import time
 import uuid
 from contextlib import nullcontext
+from dataclasses import dataclass
 from pprint import pprint
 from typing import Any, Optional
 
@@ -80,6 +81,31 @@ from verl.workers.rollout.llm_server import LLMServerManager
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+
+
+@dataclass(frozen=True)
+class _AgentLoopReuseBinding:
+    """Exact actor identities that must survive a hybrid resize with reuse enabled."""
+
+    load_balancer: Any
+    workers: tuple
+
+    @classmethod
+    def capture(cls, manager) -> "_AgentLoopReuseBinding":
+        load_balancer = getattr(getattr(manager, "llm_client", None), "_load_balancer", None)
+        if load_balancer is None:
+            raise RuntimeError("[one-step-off][resize] worker reuse requires a live load balancer")
+        workers = tuple(getattr(manager, "agent_loop_workers", None) or ())
+        if not workers:
+            raise RuntimeError("[one-step-off][resize] worker reuse requires a live agent-loop manager")
+        return cls(load_balancer=load_balancer, workers=workers)
+
+    def matches(self, manager) -> bool:
+        load_balancer = getattr(getattr(manager, "llm_client", None), "_load_balancer", None)
+        if load_balancer is not self.load_balancer:
+            return False
+        current = getattr(manager, "agent_loop_workers", None) or ()
+        return len(current) == len(self.workers) and all(a is b for a, b in zip(current, self.workers, strict=True))
 
 
 class OneStepOffRayTrainer(SeparateRayPPOTrainer):
@@ -1050,8 +1076,22 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
             except Exception as exc:
                 logger.debug("[one-step-off][resize] ignoring Ray actor kill failure: %s", exc)
 
+    def _reuse_agent_loop_workers(self) -> bool:
+        config = getattr(self, "config", None)
+        if config is None:
+            return False
+        return bool(OmegaConf.select(config, "actor_rollout_ref.rollout.agent.reuse_on_resize", default=False))
+
     async def _destroy_dynamic_resize_runtime(self, *, actor_target: int | None = None) -> None:
         checkpoint_manager = getattr(self, "checkpoint_manager", None)
+        reuse = self._reuse_agent_loop_workers()
+        manager = getattr(self, "async_rollout_manager", None)
+        if reuse:
+            if not self.hybrid_engine:
+                raise RuntimeError("[one-step-off][resize] worker reuse requires hybrid_engine=true")
+            if checkpoint_manager is None:
+                raise RuntimeError("[one-step-off][resize] worker reuse requires quiescent rollout replicas")
+            self._worker_reuse_binding = _AgentLoopReuseBinding.capture(manager)
         if checkpoint_manager is not None:
             try:
                 await checkpoint_manager.abort_replicas()
@@ -1060,9 +1100,8 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
             except Exception as exc:
                 raise RuntimeError("Cannot resize before rollout replicas are quiescent") from exc
 
-        async_rollout_manager = getattr(self, "async_rollout_manager", None)
-        if async_rollout_manager is not None:
-            self._kill_ray_actors(getattr(async_rollout_manager, "agent_loop_workers", []))
+        if manager is not None and not reuse:
+            self._kill_ray_actors(getattr(manager, "agent_loop_workers", []))
 
         llm_server_manager = getattr(self, "llm_server_manager", None)
         self._latest_rollout_rebuild_metrics = {}
@@ -1258,7 +1297,19 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
             }
         )
         self._latest_rollout_rebuild_metrics = rollout_metrics
-        self._init_agent_loop_manager()
+        if self._reuse_agent_loop_workers():
+            binding = getattr(self, "_worker_reuse_binding", None)
+            manager = getattr(self, "async_rollout_manager", None)
+            if (
+                binding is None
+                or manager is None
+                or not binding.matches(manager)
+                or getattr(self.llm_server_manager, "global_load_balancer", None) is not binding.load_balancer
+            ):
+                raise RuntimeError("[one-step-off][resize] worker reuse binding unavailable; refusing resize")
+            self._worker_reuse_binding = None
+        else:
+            self._init_agent_loop_manager()
         self._refresh_dynamic_resize_checkpoint_group_name()
         checkpoint_engine_config = self.config.actor_rollout_ref.rollout.checkpoint_engine
         backend_kwargs = checkpoint_engine_config.engine_kwargs[checkpoint_engine_config.backend]
@@ -1318,7 +1369,6 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
             "resize/hard_switch_attempted": 1.0,
             "resize/hard_switch_success": 0.0,
         }
-
         if not dynamic_resize_shared_pool_enabled(self.config):
             reason = "shared_pool_required_for_hard_switch"
             metrics.update({"resize/unsupported_reason": reason, "resize/pending_resource_switch": 1.0})

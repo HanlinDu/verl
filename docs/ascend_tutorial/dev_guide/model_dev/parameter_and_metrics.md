@@ -158,6 +158,7 @@ verl 通过层级化的 YAML 配置文件管理所有参数，涉及到的所有
 | `actor_rollout_ref.rollout.agent.num_workers` | `8` | Agent 工作进程数 |
 | `actor_rollout_ref.rollout.agent.default_agent_loop` | `single_turn_agent` | 默认 Agent 循环类型 |
 | `actor_rollout_ref.rollout.agent.agent_loop_config_path` | `null` | Agent 循环配置文件路径 |
+| `actor_rollout_ref.rollout.agent.reuse_on_resize` | `false` | 混合动态换卡时是否保留 agent-loop 工作进程；非混合模式不支持 |
 | `actor_rollout_ref.rollout.agent.custom_async_server.path` | `null` | 自定义异步服务路径 |
 | `actor_rollout_ref.rollout.agent.custom_async_server.name` | `null` | 自定义异步服务名称 |
 
