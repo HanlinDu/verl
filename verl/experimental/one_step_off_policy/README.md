@@ -332,6 +332,15 @@ To keep the agent-loop worker pool unchanged across a scheduled hybrid switch, a
 requires a quiescent rollout, the same manager, load balancer and worker actors, and otherwise stops the
 run. It is unsupported with a non-hybrid engine.
 
+`trainer.dynamic_resize.hard_switch.retain_batch_for_overlap=true` opts into an earlier decision
+for scheduled hard switches. The driver keeps the completed batch (including rollout probabilities),
+gates before sending the next batch, and partitions the rows on the layout that will train them.
+An accepted GPU-direct switch publishes the previous update once on the new layout, then dispatches
+the next batch before updating the actor. A rejection or unchanged target keeps the normal dispatch
+opportunity. There is no extra generation on the final step. Disk-backed migration is not supported
+at this boundary: its normal checkpoint would describe a step whose update has not completed.
+Without this option, the normal step-end switch and post-switch dispatch remain unchanged.
+
 ## Functional Support
 
 | Category           | Support Situation                                                                                               |

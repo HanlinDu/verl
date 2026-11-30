@@ -209,6 +209,14 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
         self._host_staging_config = HostStagingConfig.from_dict(
             self._dynamic_resize_cfg.get("handoff", {"enable": False})
         )
+        hard_switch = self._cfg_to_plain_dict(self._dynamic_resize_cfg.get("hard_switch"))
+        self._retain_batch_for_overlap = bool(
+            hard_switch.get("retain_batch_for_overlap", False) and self._dynamic_resize_hard_switch_enabled()
+        )
+        if self._retain_batch_for_overlap:
+            steps = [int(item["step"]) for item in self._normalize_dynamic_resize_schedule()]
+            if len(steps) != len(set(steps)):
+                raise ValueError("retained-batch scheduling requires at most one proposal per step")
         self._resize_trace_config = build_resize_trace_config(self.config)
         self._latest_resize_control_metrics: dict[str, float | str | int] = self._default_resize_control_metrics()
         self._latest_resize_budget_metrics: dict[str, float | str | int] = self._default_resize_budget_metrics()
@@ -1336,7 +1344,7 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
         self._build_dynamic_resize_checkpoint_manager()
 
     async def _apply_dynamic_resize_hard_switch(
-        self, *, item: dict[str, Any], required_action: str
+        self, *, item: dict[str, Any], required_action: str, before_update: bool = False
     ) -> dict[str, float | str | int]:
         """Run a hard switch, using a scratch checkpoint only for the disk-backed first step."""
         first_batch_pending = bool(getattr(self, "_startup_fused_first_batch_pending", False))
@@ -1438,7 +1446,11 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
                     metrics["resize/handoff_error"] = optimizer_stage_metrics["resize/handoff_error"]
 
         with marked_timer("dynamic_resize_update_weights", self.timing_raw, color="green"):
-            await self.checkpoint_manager.update_weights(self.global_steps)
+            version = self.global_steps
+            if before_update:
+                previous = self.global_steps - 1
+                version = previous if previous >= self.config.trainer.critic_warmup else 0
+            await self.checkpoint_manager.update_weights(version)
         # The switch re-synced the live actor weights onto the rebuilt rollout;
         # record it so a following deferred submit reports the actual version.
         if getattr(self, "_trace", None) is not None:
@@ -1476,7 +1488,7 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
             )
         return metrics
 
-    async def _maybe_dynamic_resize(self) -> dict[str, float | str | int]:
+    async def _maybe_dynamic_resize(self, *, before_update: bool = False) -> dict[str, float | str | int]:
         if not self._dynamic_resize_enabled:
             return {}
 
@@ -1486,6 +1498,7 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
             **getattr(self, "_latest_resize_handoff_metrics", {}),
         }
         schedule_seen = False
+        switched = False
         for item in self._normalize_dynamic_resize_schedule():
             if int(item.get("step", -1)) != self.global_steps:
                 continue
@@ -1547,7 +1560,19 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
                         decision="accepted",
                         reason="hard_switch",
                     )
-                metrics.update(await self._apply_dynamic_resize_hard_switch(item=item, required_action=required_action))
+                if before_update:
+                    # A disk checkpoint named for this step would falsely advertise a completed update.
+                    if not self._gpu_direct_actor_model_resize_enabled():
+                        raise ValueError("retaining a batch across a switch requires GPU-direct handoff")
+                    result = await self._apply_dynamic_resize_hard_switch(
+                        item=item, required_action=required_action, before_update=True
+                    )
+                    if not result.get("resize/hard_switch_success"):
+                        raise RuntimeError("retained-batch switch did not complete; refusing to dispatch")
+                    switched = True
+                    metrics.update(result)
+                else:
+                    metrics.update(await self._apply_dynamic_resize_hard_switch(item=item, required_action=required_action))
                 continue
 
             reason = "dynamic_resize_hard_switch_disabled"
@@ -1589,7 +1614,10 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
         self._latest_resize_handoff_metrics = {
             key: value for key, value in metrics.items() if key.startswith("resize/handoff_")
         }
-        return dict(metrics)
+        result = dict(metrics)
+        if before_update:
+            result["resize/retained_batch_switched"] = int(switched)
+        return result
 
     def _init_resource_pools(self):
         self.resource_pool_manager.create_resource_pool()
@@ -1853,14 +1881,15 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
 
         if "response_mask" not in batch.batch.keys():
             batch.batch["response_mask"] = compute_response_mask(batch)
-        # Balance the number of valid tokens across DP ranks.
-        # NOTE: This usually changes the order of data in the `batch`,
-        # which won't affect the advantage calculation (since it's based on uid),
-        # but might affect the loss calculation (due to the change of mini-batching).
+        if not getattr(self, "_retain_batch_for_overlap", False):
+            self._finish_rollout_batch(batch, metrics)
+        return metrics, timing_raw, epoch, batch, None
+
+    def _finish_rollout_batch(self, batch, metrics):
+        # Partition exactly once on the layout that will consume these rows. DataProto.reorder
+        # keeps token ids, rollout log probabilities, masks and sample identities together.
         if self.config.trainer.balance_batch:
             self._balance_batch(batch, metrics=metrics)
-
-        # compute global_valid tokens
         batch.meta_info["global_token_num"] = torch.sum(batch.batch["attention_mask"], dim=-1).tolist()
 
         # Launch individual reward computations as each generation completes
@@ -1916,7 +1945,6 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
             raise RuntimeError("startup-fused first batch restore returned without the required 4/4 split")
         metrics.update(restore_metrics)
         self._startup_fused_first_batch_pending = False
-
     @staticmethod
     @ray.remote
     def _launch_individual_rewards(batch, config, tokenizer):
@@ -2107,7 +2135,12 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
         self._fit_collect_metrics(batch)
         self.metrics.update(self._record_resize_control_observation(batch=batch))
         self._fit_experimental(batch)
-        self.metrics.update(await self._maybe_dynamic_resize())
+        early = getattr(self, "_early_resize_metrics", None)
+        if early is None:
+            self.metrics.update(await self._maybe_dynamic_resize())
+        else:
+            self.metrics.update(early)
+            self._early_resize_metrics = None
         if batch_data_future is None and not self.is_last_step:
             self._trace_batch_id = getattr(self, "_trace_batch_id", 0) + 1
             next_batch_id = self._trace_batch_id
@@ -2160,23 +2193,41 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
             metrics.update(_metrics)
             batch.meta_info.pop("timing", None)
 
-        # sync weights from actor to rollout
-        with marked_timer("sync_rollout_weights", timing_raw, color="purple"):
-            self._fit_update_weights()
+        retain = getattr(self, "_retain_batch_for_overlap", False)
+        defer = not self.is_last_step and self._should_defer_next_rollout_for_resize()
+        early = None
+        if retain and defer:
+            # The current future is drained; no next batch has been submitted. Gate on the
+            # previous completed observation, not on an update that has not happened yet.
+            early = await self._maybe_dynamic_resize(before_update=True)
+            self._early_resize_metrics = early
+        if retain:
+            self._finish_rollout_batch(batch, metrics)
+        if early is None or not early["resize/retained_batch_switched"]:
+            with marked_timer("sync_rollout_weights", timing_raw, color="purple"):
+                self._fit_update_weights()
 
         # async next generation (the defer switch only applies before the last step)
         defer = self._should_defer_next_rollout_for_resize() if not self.is_last_step else False
+        submit_next = not self.is_last_step and (not defer or early is not None)
         if _trace is not None and not self.is_last_step:
+            trace_reason = (
+                "retained_batch_early"
+                if early is not None
+                else "scheduled_hard_switch"
+                if defer
+                else "no_deferred_switch"
+            )
             _trace.mark(
                 "rollout_defer_decision",
                 step=self.global_steps,
-                defer=bool(defer),
-                reason="scheduled_hard_switch" if defer else "no_deferred_switch",
+                defer=not submit_next,
+                reason=trace_reason,
             )
-        if not self.is_last_step and not defer:
-            self._trace_batch_id = getattr(self, "_trace_batch_id", 0) + 1
-            next_batch_id = self._trace_batch_id
+        if submit_next:
             if _trace is not None:
+                self._trace_batch_id = getattr(self, "_trace_batch_id", 0) + 1
+                next_batch_id = self._trace_batch_id
                 _trace.mark(
                     "gen_task_submit",
                     batch=next_batch_id,

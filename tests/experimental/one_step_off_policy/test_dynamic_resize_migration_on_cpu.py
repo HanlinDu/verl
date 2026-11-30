@@ -128,7 +128,8 @@ def test_checkpoint_restore_always_loads_the_full_actor_state():
     trainer.critic_wg.load_checkpoint.assert_called_once_with("checkpoint/critic", del_local_after_load=False)
 
 
-def test_gpu_direct_hard_switch_moves_state_without_a_checkpoint_round_trip():
+@pytest.mark.parametrize("early,warmup,published", [(False, 0, 2), (True, 0, 1), (True, 2, 0)])
+def test_gpu_direct_hard_switch_moves_state_without_a_checkpoint_round_trip(early, warmup, published):
     """GPU-direct keeps the training state on the devices: nothing is saved, staged or loaded.
 
     The previous topology stays active until the rollout weights are synchronised; the shard-to-shard
@@ -149,7 +150,7 @@ def test_gpu_direct_hard_switch_moves_state_without_a_checkpoint_round_trip():
         dynamic_resize_shared_pool_enabled=lambda config: True,
     )
     trainer = cls()
-    trainer.config = None
+    trainer.config = SimpleNamespace(trainer=SimpleNamespace(critic_warmup=warmup))
     trainer.timing_raw = {}
     trainer.global_steps = 2
     trainer.hybrid_engine = True
@@ -184,10 +185,10 @@ def test_gpu_direct_hard_switch_moves_state_without_a_checkpoint_round_trip():
     trainer._rebuild_hybrid_dynamic_resize_runtime = rebuild
     trainer.checkpoint_manager = SimpleNamespace(update_weights=update_weights)
 
-    metrics = asyncio.run(trainer._apply_dynamic_resize_hard_switch(item={}, required_action="expand"))
+    metrics = asyncio.run(trainer._apply_dynamic_resize_hard_switch(item={}, required_action="expand", before_update=early))
 
     previous = {"actor_size": 4, "rollout_size": 4}
-    assert events == [("destroy", 6, previous), ("rebuild", 6, 2, previous), ("update_weights", 2, previous)]
+    assert events == [("destroy", 6, previous), ("rebuild", 6, 2, previous), ("update_weights", published, previous)]
     assert trainer._active_dynamic_resize_topology == {"actor_size": 6, "rollout_size": 2}
     for name in checkpoint_round_trip:
         getattr(trainer, name).assert_not_called()
