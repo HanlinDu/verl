@@ -287,4 +287,3 @@ enabled equally in both arms of any timing comparison.
 Existing retained-batch and unified-trace features are not included in this
 standalone option. Combining them requires preserving their actual scheduling
 and trace contracts; this option alone is not an already-frozen GPU experiment.
-
