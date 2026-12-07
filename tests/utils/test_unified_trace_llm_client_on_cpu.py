@@ -108,7 +108,7 @@ def _load_client_methods():
     found = {
         node.name: node
         for node in cls.body
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in wanted
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name in wanted
     }
     assert set(found) == wanted, f"LLMServerClient is missing {sorted(wanted - set(found))}"
     for node in found.values():

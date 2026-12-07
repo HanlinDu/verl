@@ -39,7 +39,7 @@ def _load(path, names, namespace):
                 if isinstance(decorator, ast.Name) and decorator.id == "dataclass"
             ]
             for method in node.body:
-                if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if isinstance(method, ast.FunctionDef | ast.AsyncFunctionDef):
                     method.decorator_list = [
                         decorator
                         for decorator in method.decorator_list
