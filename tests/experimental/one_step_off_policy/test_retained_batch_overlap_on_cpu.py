@@ -188,7 +188,6 @@ def _run_step(trainer, batch):
     return asyncio.run(trainer.fit_step(_future(batch), iter([])))
 
 
-
 @pytest.mark.parametrize("active,target", [((4, 4), (6, 2)), ((6, 2), (2, 6))])
 def test_retain_on_switch_before_training_in_both_directions(active, target):
     trainer = _make_trainer(retain=True, active=active, target=target)
@@ -222,9 +221,9 @@ def test_retain_off_keeps_ordinary_end_of_step_switch(active, target):
     assert trainer.trained == [_digest(batch)]
     assert trainer.submitted == [1]
     assert len([event for event in trainer.events if event[0] == "switch"]) == 1
-    assert [event[0] for event in trainer.events].index("compute_reward") < [event[0] for event in trainer.events].index(
-        "switch"
-    )
+    assert [event[0] for event in trainer.events].index("compute_reward") < [
+        event[0] for event in trainer.events
+    ].index("switch")
     assert trainer.metrics.get("resize/retained_batch_switched", 0.0) == 0.0
 
 

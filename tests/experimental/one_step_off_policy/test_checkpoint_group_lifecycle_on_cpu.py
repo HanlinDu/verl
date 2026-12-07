@@ -17,9 +17,9 @@
 import ast
 import asyncio
 import logging
+import os
 import sys
 import time
-import os
 from contextlib import nullcontext
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -220,8 +220,16 @@ def test_restored_completed_updates_are_initialized_before_initial_publication(m
     trainer = cls()
     trainer._checkpoint_sync_active = True
     trainer.config = OmegaConf.create(
-        {"trainer": {"project_name": "local", "experiment_name": "restore", "logger": [],
-                     "critic_warmup": warmup, "val_before_train": True, "val_only": True}}
+        {
+            "trainer": {
+                "project_name": "local",
+                "experiment_name": "restore",
+                "logger": [],
+                "critic_warmup": warmup,
+                "val_before_train": True,
+                "val_only": True,
+            }
+        }
     )
     trainer.timing_raw = {}
     publications = []

@@ -844,6 +844,8 @@ trainer:
   balance_batch: true
   total_epochs: 30
   total_training_steps: null
+  unified_trace:
+    enable: false
   project_name: verl_examples
   experiment_name: gsm8k
   logger:

@@ -1,3 +1,17 @@
+# Copyright 2026 Individual Contributor: LeonardW-sl
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """Read-only sync-outer validation and interval extraction for unified traces.
 
 No Ray, torch or GPU imports. ``analyze_sync`` takes the flat event list emitted
@@ -88,7 +102,6 @@ def analyze_sync(events):
 
         naive = bool(begin.get("naive", False))
         if naive:
-
             for phase in _SINGLE_PHASES:
                 if sync_id in single_begins[phase] or sync_id in single_ends[phase]:
                     raise ValueError(f"naive sync {sync_id} has unexpected {phase} phase")
@@ -134,7 +147,7 @@ def analyze_sync(events):
                 ("teardown_group", phase_bounds["teardown_group"]),
                 ("resume", kv_bounds["resume"]),
             ]
-            for (left_name, left), (right_name, right) in zip(ordered, ordered[1:]):
+            for (left_name, left), (right_name, right) in zip(ordered, ordered[1:], strict=False):
                 if left[1] > right[0]:
                     raise ValueError(f"phase order {left_name} -> {right_name} for sync_id={sync_id}")
 
@@ -170,9 +183,7 @@ def validate_expected_sync(events, fit, steps):
             _one(rows, f"{label} step={step}")
     got = set(begins)
     if got != expected or set(ends) != expected:
-        raise ValueError(
-            f"driver sync steps {sorted(got)} / {sorted(ends)} do not match expected {sorted(expected)}"
-        )
+        raise ValueError(f"driver sync steps {sorted(got)} / {sorted(ends)} do not match expected {sorted(expected)}")
     for step in sorted(expected):
         begin = _one(begins[step], f"sync_begin step={step}")
         end = _one(ends[step], f"sync_end step={step}")
@@ -198,10 +209,7 @@ def validate_expected_sync(events, fit, steps):
         matches = [
             row
             for row in outers
-            if row[1] == step
-            and row[2] == driver
-            and begin["ns"] <= row[3]
-            and row[4] <= end["ns"]
+            if row[1] == step and row[2] == driver and begin["ns"] <= row[3] and row[4] <= end["ns"]
         ]
         if len(matches) != 1:
             raise ValueError(f"driver sync step {step} must wrap exactly one sync_outer; found {len(matches)}")

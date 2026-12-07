@@ -104,7 +104,6 @@ class _Batch:
         self.non_tensor_batch = {"index": list(rows), "uid": [f"uid-{row}" for row in rows]}
         self.meta_info = {"timing": {}}
 
-
     def __len__(self):
         return len(self.rows)
 
@@ -120,7 +119,6 @@ class _Batch:
         }
         output.meta_info = dict(self.meta_info)
         return output
-
 
     def union(self, other):
         assert isinstance(other, _Batch)
@@ -418,7 +416,6 @@ def _install_driver(namespace, *, total_steps, defer_steps=(), fused=False):
     def _fit_prepare_step():
         driver.is_last_step = driver.global_steps >= driver.total_training_steps
 
-
     def _fit_start_profile():
         return None
 
@@ -464,7 +461,6 @@ def _install_driver(namespace, *, total_steps, defer_steps=(), fused=False):
         observed.updates.append((driver.global_steps, consumed))
         return batch
 
-
     def _fit_dump_data(batch):
         return None
 
@@ -509,7 +505,6 @@ def _install_driver(namespace, *, total_steps, defer_steps=(), fused=False):
     def _active_rollout_size():
         return driver._layout[1]
 
-
     def _pool_target_size(item):
         return int(item.get("size", 0))
 
@@ -537,7 +532,6 @@ def _install_driver(namespace, *, total_steps, defer_steps=(), fused=False):
                 success=True,
             )
         return {"resize/hard_switch_success": 1.0}
-
 
     def _fit_update_weights():
         observed.syncs.append(driver.global_steps)
@@ -673,7 +667,6 @@ def test_deferred_next_batch_uses_stable_identity():
     assert [row["weight_version"] for row in result["steps"]] == [0, 0]
 
 
-
 def test_startup_restore_runs_once_and_keeps_first_batch_lineage(monkeypatch):
     monkeypatch.setenv("VERL_STARTUP_FUSED_FIRST_BATCH", "1")
     namespace = _load_methods()
@@ -692,7 +685,6 @@ def test_startup_restore_runs_once_and_keeps_first_batch_lineage(monkeypatch):
     assert [event["batch"] for event in _named(events, "train_need_batch")] == [1, 2]
     result = _analyze(events)
     assert [row["batch"] for row in result["steps"]] == [1, 2]
-
 
 
 def test_trace_disabled_driver_still_completes_control_flow():

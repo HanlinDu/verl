@@ -1,3 +1,17 @@
+# Copyright 2026 Individual Contributor: LeonardW-sl
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
 """CPU-only checks for sync_outer validation and interval extraction."""
 
 import sys
@@ -7,8 +21,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
-import unified_trace_sync as sync_check
-
+import unified_trace_sync as sync_check  # noqa: E402
 
 SOURCE = "test-source"
 
@@ -21,20 +34,44 @@ def full_sync(sync_id="s1", step=1, base=100, policy=False):
     """A complete non-naive sync: outer 100..200 with five child pairs in order."""
     return [
         event("sync_outer_begin", base, sync_id=sync_id, step=step, naive=False),
-        event("kv_cache_release_resume_begin", base + 2, sync_id=sync_id, step=step,
-              operation="release", rebuild_group_policy=policy),
-        event("kv_cache_release_resume_end", base + 8, sync_id=sync_id, step=step,
-              operation="release", rebuild_group_policy=policy),
+        event(
+            "kv_cache_release_resume_begin",
+            base + 2,
+            sync_id=sync_id,
+            step=step,
+            operation="release",
+            rebuild_group_policy=policy,
+        ),
+        event(
+            "kv_cache_release_resume_end",
+            base + 8,
+            sync_id=sync_id,
+            step=step,
+            operation="release",
+            rebuild_group_policy=policy,
+        ),
         event("prepare_group_begin", base + 10, sync_id=sync_id, step=step, rebuild_group_policy=policy),
         event("prepare_group_end", base + 20, sync_id=sync_id, step=step, rebuild_group_policy=policy),
         event("transfer_begin", base + 25, sync_id=sync_id, step=step),
         event("transfer_end", base + 60, sync_id=sync_id, step=step),
         event("teardown_group_begin", base + 65, sync_id=sync_id, step=step, rebuild_group_policy=policy),
         event("teardown_group_end", base + 75, sync_id=sync_id, step=step, rebuild_group_policy=policy),
-        event("kv_cache_release_resume_begin", base + 80, sync_id=sync_id, step=step,
-              operation="resume", rebuild_group_policy=policy),
-        event("kv_cache_release_resume_end", base + 88, sync_id=sync_id, step=step,
-              operation="resume", rebuild_group_policy=policy),
+        event(
+            "kv_cache_release_resume_begin",
+            base + 80,
+            sync_id=sync_id,
+            step=step,
+            operation="resume",
+            rebuild_group_policy=policy,
+        ),
+        event(
+            "kv_cache_release_resume_end",
+            base + 88,
+            sync_id=sync_id,
+            step=step,
+            operation="resume",
+            rebuild_group_policy=policy,
+        ),
         event("sync_outer_end", base + 100, sync_id=sync_id, step=step, status="ok"),
     ]
 
@@ -65,8 +102,7 @@ def test_missing_mandatory_child_fails(drop):
 
 def test_missing_one_kv_operation_fails():
     events = [
-        e for e in full_sync()
-        if not (e["name"] == "kv_cache_release_resume_begin" and e.get("operation") == "resume")
+        e for e in full_sync() if not (e["name"] == "kv_cache_release_resume_begin" and e.get("operation") == "resume")
     ]
     with pytest.raises(ValueError, match="expected one"):
         sync_check.analyze_sync(events)
@@ -156,13 +192,9 @@ def run_events(steps, *, critic_warmup=0, startup=True, switches=0):
             events += driver_sync(step, base, f"step-{step}-{base}")
             base += 1000
     for index in range(switches):
-        events.append(
-            event("resize_switch_begin", base, sync_id=None, step=steps[0], switch_kind="scheduled")
-        )
+        events.append(event("resize_switch_begin", base, sync_id=None, step=steps[0], switch_kind="scheduled"))
         events += full_sync(f"switch-{index}-{base}", step=steps[0], base=base + 1)
-        events.append(
-            event("resize_switch_end", base + 300, sync_id=None, step=steps[0], switch_kind="scheduled")
-        )
+        events.append(event("resize_switch_end", base + 300, sync_id=None, step=steps[0], switch_kind="scheduled"))
         base += 1000
     return events
 

@@ -131,9 +131,7 @@ async def apply_received_weights(engine, adapter, global_steps) -> None:
             await adapter.update_weights(weights, global_steps=global_steps, weight_sync_context=context)
             if not weights.exhausted:
                 raise RuntimeError("rollout returned before exhausting the received weight iterator")
-            record_sync_event(
-                context, "receive_apply_complete", application_evidence_event="weight_apply_complete"
-            )
+            record_sync_event(context, "receive_apply_complete", application_evidence_event="weight_apply_complete")
     except BaseException as error:
         if begin_error is not None and error is not begin_error:
             add_note = getattr(begin_error, "add_note", None)
@@ -265,7 +263,7 @@ class LoadedWeightObserver(WeightSyncManifest):
             samples, compared, compared_elements = [], set(), 0
             sample_names = [name for name in self.samples if name in actual]
             remaining = sorted(actual.keys() - set(sample_names), key=_name_order)
-            sample_names += remaining[:_MAX_SAMPLE_TENSORS - len(sample_names)]
+            sample_names += remaining[: _MAX_SAMPLE_TENSORS - len(sample_names)]
             for name in sample_names:
                 sample = _tensor_sample(actual[name])
                 comparable = name in matched and name in self.samples

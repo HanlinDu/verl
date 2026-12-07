@@ -1614,7 +1614,9 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
                     switched = True
                     metrics.update(result)
                 else:
-                    metrics.update(await self._apply_dynamic_resize_hard_switch(item=item, required_action=required_action))
+                    metrics.update(
+                        await self._apply_dynamic_resize_hard_switch(item=item, required_action=required_action)
+                    )
                 continue
 
             reason = "dynamic_resize_hard_switch_disabled"
@@ -1981,6 +1983,7 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
             raise RuntimeError("startup-fused first batch restore returned without the required 4/4 split")
         metrics.update(restore_metrics)
         self._startup_fused_first_batch_pending = False
+
     @staticmethod
     @ray.remote
     def _launch_individual_rewards(batch, config, tokenizer):

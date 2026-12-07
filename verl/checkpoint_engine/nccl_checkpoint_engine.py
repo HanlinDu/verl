@@ -190,7 +190,9 @@ class NCCLCheckpointEngine(CheckpointEngine):
                 "is_master": self.is_master,
             }
             self.sync_context = dict(
-                sync_context or {}, member=self._member, group_name=self.group_name,
+                sync_context or {},
+                member=self._member,
+                group_name=self.group_name,
                 cached_group_generation=self._group_generation,
             )
             record_sync_event(self.sync_context, "buffers_prepare_begin")
@@ -311,8 +313,10 @@ class NCCLCheckpointEngine(CheckpointEngine):
         if not current or previous is None or len(current) != len(previous):
             raise RuntimeError("Checkpoint native communicator resources were lost or replaced")
         for (key, comms), (old_key, old_comms) in zip(current, previous, strict=True):
-            if key != old_key or len(comms) != len(old_comms) or any(
-                comm is not old for comm, old in zip(comms, old_comms, strict=True)
+            if (
+                key != old_key
+                or len(comms) != len(old_comms)
+                or any(comm is not old for comm, old in zip(comms, old_comms, strict=True))
             ):
                 raise RuntimeError("Checkpoint native communicator object changed")
 
@@ -349,7 +353,9 @@ class NCCLCheckpointEngine(CheckpointEngine):
             return
         if owned is not None and group is None and getattr(owned, "_dev_comm_map", "missing") is None:
             record_sync_event(
-                self.sync_context, "group_already_released", reason=reason,
+                self.sync_context,
+                "group_already_released",
+                reason=reason,
                 **self._native_evidence(),
             )
             self._native_group = None
@@ -403,7 +409,8 @@ class NCCLCheckpointEngine(CheckpointEngine):
             errors.append(RuntimeError("NCCL initialization resources cannot be confirmed released"))
         if errors:
             record(
-                "native_group_destroy_failure", evidence_scope="ray_group_destroy_and_native_map_release",
+                "native_group_destroy_failure",
+                evidence_scope="ray_group_destroy_and_native_map_release",
                 errors=[repr(exc) for exc in errors],
             )
             self._destruction_error = RuntimeError(f"NCCL native cleanup failed: {errors!r}")
@@ -503,8 +510,12 @@ class NCCLCheckpointEngine(CheckpointEngine):
         self.socket.setsockopt_string(zmq.SUBSCRIBE, self.topic)
 
     def init_process_group(
-        self, rank: int, world_size: int, master_metadata: MasterMetadata,
-        reuse_group: bool = False, sync_context: dict | None = None,
+        self,
+        rank: int,
+        world_size: int,
+        master_metadata: MasterMetadata,
+        reuse_group: bool = False,
+        sync_context: dict | None = None,
     ):
         """Initialize the NCCL process group.
 
@@ -544,9 +555,7 @@ class NCCLCheckpointEngine(CheckpointEngine):
             raise RuntimeError("Managed checkpoint engine was not prepared or was closed")
         member = context["member"]
         expected_rank = (
-            (0 if member["role_rank"] == 0 else -1)
-            if member["role"] == "actor"
-            else member["role_rank"] + 1
+            (0 if member["role_rank"] == 0 else -1) if member["role"] == "actor" else member["role_rank"] + 1
         )
         if context["group_name"] != self.group_name or member != self._member:
             raise RuntimeError("Checkpoint initialization identity differs from prepared member")
@@ -623,8 +632,10 @@ class NCCLCheckpointEngine(CheckpointEngine):
                     except BaseException as exc:
                         try:
                             record_sync_event(
-                                context, "native_communicator_create_failure",
-                                evidence_scope="native_create_call", error=repr(exc),
+                                context,
+                                "native_communicator_create_failure",
+                                evidence_scope="native_create_call",
+                                error=repr(exc),
                             )
                         except Exception as recording_error:
                             remember_recording_error(recording_error)
@@ -636,8 +647,10 @@ class NCCLCheckpointEngine(CheckpointEngine):
                     self._pending_native_comms.append(comm)
                     try:
                         record_sync_event(
-                            context, "native_communicator_create_success",
-                            evidence_scope="native_create_call", native_object_id=id(comm),
+                            context,
+                            "native_communicator_create_success",
+                            evidence_scope="native_create_call",
+                            native_object_id=id(comm),
                         )
                     except Exception as recording_error:
                         remember_recording_error(recording_error)
@@ -661,14 +674,18 @@ class NCCLCheckpointEngine(CheckpointEngine):
                 if observation_error is not None:
                     raise observation_error
                 record_sync_event(
-                    context, "native_group_ready", evidence_scope="barrier_after_native_create",
+                    context,
+                    "native_group_ready",
+                    evidence_scope="barrier_after_native_create",
                     **self._native_evidence(),
                 )
             else:
                 collective.barrier(self.group_name)
                 self._assert_native_unchanged()
                 record_sync_event(
-                    context, "native_group_reuse", evidence_scope="native_reuse_verified",
+                    context,
+                    "native_group_reuse",
+                    evidence_scope="native_reuse_verified",
                     **self._native_evidence(),
                 )
         except BaseException as exc:

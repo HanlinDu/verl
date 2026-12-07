@@ -325,8 +325,8 @@ def _install_trainer(namespace, *, fused, faults=(), initial_step=1):
     trainer._active_rollout_size = lambda: active_topology[1]
 
     generated, trained, switches, order = [], [], [], []
-    trainer._fit_update_actor = (
-        lambda batch: trained.append((trainer.global_steps, tuple(active_topology), batch.digest())) or batch
+    trainer._fit_update_actor = lambda batch: (
+        trained.append((trainer.global_steps, tuple(active_topology), batch.digest())) or batch
     )
 
     async def generate(batch):
@@ -475,7 +475,7 @@ def _checkpoint_trainer(
     trainer._prepare_dynamic_resize_handoff_session = lambda folder: record("prepare_handoff", folder) or {}
     trainer._stage_dynamic_resize_optimizer_handoff = lambda folder: record("stage_optimizer", folder) or {}
     trainer._load_dynamic_resize_checkpoint = lambda folder: record("load_checkpoint", folder)
-    trainer._complete_dynamic_resize_handoff_session = lambda folder: (record("complete_handoff", folder) or {})
+    trainer._complete_dynamic_resize_handoff_session = lambda folder: record("complete_handoff", folder) or {}
 
     async def destroy_runtime(**kwargs):
         record("destroy_runtime", **kwargs)

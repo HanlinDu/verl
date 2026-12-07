@@ -95,9 +95,7 @@ class _Model(torch.nn.Module):
 
 def _runtime(monkeypatch, *, transform=None, receive_error=None, event_recorder=None, sender_boundary=None):
     """Run production adapter + loader; replace only IPC/vLLM service boundaries."""
-    state = SimpleNamespace(
-        buckets=[], rpc=[], labels=[], cache_clears=0, transforms=0, acks=0, callback_raised=False
-    )
+    state = SimpleNamespace(buckets=[], rpc=[], labels=[], cache_clears=0, transforms=0, acks=0, callback_raised=False)
     model = _Model()
 
     class Receiver:
@@ -691,6 +689,7 @@ def test_begin_recording_failure_still_drains_every_bucket_before_raising(monkey
     assert torch.equal(model.w, torch.zeros(2, 3))
     assert model.b.item() == 0
     assert not hasattr(loader, "weight_version")
+
 
 def test_bucket_observation_failure_drains_remaining_acks_without_later_load_or_version(monkeypatch, tmp_path):
     model, loader, adapter, state = _runtime(monkeypatch)

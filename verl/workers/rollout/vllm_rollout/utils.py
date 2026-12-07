@@ -27,7 +27,7 @@ from vllm.outputs import RequestOutput
 
 from verl.checkpoint_engine.weight_sync import LoadedWeightObserver, record_sync_event, record_sync_failure
 from verl.plugin.platform import get_platform
-from verl.utils.device import is_npu_available
+from verl.utils.device import get_torch_device, is_npu_available
 from verl.utils.vllm import TensorLoRARequest, VLLMHijack
 from verl.utils.vllm.patch import patch_vllm_moe_model_weight_loader
 from verl.utils.vllm.vllm_fp8_utils import apply_vllm_fp8_patches, is_fp8_model, load_quanted_weights
@@ -269,8 +269,8 @@ class vLLMColocateWorkerExtension:
             if key in context:
                 context[f"coordinator_{key}"] = context.pop(key)
         device_uuid = None
-        if self.device is not None and self.device.type == "cuda":
-            device_index = self.device.index if self.device.index is not None else torch.cuda.current_device()
+        if self.device is not None and self.device.type != "cpu" and not is_npu_available():
+            device_index = self.device.index if self.device.index is not None else get_torch_device().current_device()
             device_uuid = get_device_uuid(device_index)
         fields = {
             "inference_local_rank": self.local_rank,
@@ -382,6 +382,7 @@ class vLLMColocateWorkerExtension:
                 )
             )
         else:
+
             def apply_bucket(weights):
                 nonlocal observation_error
                 if observation_error is not None:
@@ -393,6 +394,7 @@ class vLLMColocateWorkerExtension:
                     observation_error = error
                     return
                 self._update_weights(weights, peft_config=peft_config, base_sync_done=base_sync_done)
+
             try:
                 receiver.receive_weights(on_bucket_received=apply_bucket)
             except BaseException as drain_error:

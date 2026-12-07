@@ -1128,9 +1128,7 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 except BaseException as error:
                     begin_error = error
                 manifest = (
-                    WeightSyncManifest()
-                    if begin_error is None and context.get("record_dir") is not None
-                    else None
+                    WeightSyncManifest() if begin_error is None and context.get("record_dir") is not None else None
                 )
                 weight_sync_error = None
                 try:

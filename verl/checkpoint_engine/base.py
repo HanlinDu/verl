@@ -453,11 +453,10 @@ class CheckpointEngineManager:
             # Snapshot the role views and handles before prepare. Later mutations must not redirect cleanup.
             self._bound_groups = (actor, rollout)
             self._bound_handles = (tuple(actor.workers), tuple(rollout.workers))
-            self._owned_groups = tuple(
-                view for group in (actor, rollout) for view in self._single_member_views(group)
-            )
+            self._owned_groups = tuple(view for group in (actor, rollout) for view in self._single_member_views(group))
         elif self._bound_groups != (actor, rollout) or self._bound_handles != (
-            tuple(actor.workers), tuple(rollout.workers)
+            tuple(actor.workers),
+            tuple(rollout.workers),
         ):
             raise RuntimeError("Checkpoint membership changed without closing the old manager")
         metadata = ray.get(
@@ -586,10 +585,12 @@ class CheckpointEngineManager:
             try:
                 refs.extend(
                     group.execute_checkpoint_engine(
-                        method=["close"] * group.world_size, reason=[reason] * group.world_size,
+                        method=["close"] * group.world_size,
+                        reason=[reason] * group.world_size,
                         expected_incarnation=(
                             self._owned_incarnations[offset : offset + group.world_size]
-                            if self._owned_incarnations is not None else [None] * group.world_size
+                            if self._owned_incarnations is not None
+                            else [None] * group.world_size
                         ),
                     )
                 )

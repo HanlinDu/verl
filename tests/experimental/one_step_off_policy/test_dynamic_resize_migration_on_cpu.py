@@ -185,7 +185,9 @@ def test_gpu_direct_hard_switch_moves_state_without_a_checkpoint_round_trip(earl
     trainer._rebuild_hybrid_dynamic_resize_runtime = rebuild
     trainer.checkpoint_manager = SimpleNamespace(update_weights=update_weights)
 
-    metrics = asyncio.run(trainer._apply_dynamic_resize_hard_switch(item={}, required_action="expand", before_update=early))
+    metrics = asyncio.run(
+        trainer._apply_dynamic_resize_hard_switch(item={}, required_action="expand", before_update=early)
+    )
 
     previous = {"actor_size": 4, "rollout_size": 4}
     assert events == [("destroy", 6, previous), ("rebuild", 6, 2, previous), ("update_weights", published, previous)]

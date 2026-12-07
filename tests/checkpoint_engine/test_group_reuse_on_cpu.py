@@ -34,13 +34,15 @@ def _load(path, names, namespace):
         if isinstance(node, ast.ClassDef):
             node.bases = []
             node.decorator_list = [
-                decorator for decorator in node.decorator_list
+                decorator
+                for decorator in node.decorator_list
                 if isinstance(decorator, ast.Name) and decorator.id == "dataclass"
             ]
             for method in node.body:
                 if isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     method.decorator_list = [
-                        decorator for decorator in method.decorator_list
+                        decorator
+                        for decorator in method.decorator_list
                         if isinstance(decorator, ast.Name) and decorator.id in {"classmethod", "staticmethod"}
                     ]
     future = ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0)
@@ -143,13 +145,16 @@ class _Runtime:
             get_nccl_unique_id=lambda: b"uid",
         )
         self.collective = SimpleNamespace(
-            init_collective_group=self.init, destroy_collective_group=self.destroy,
+            init_collective_group=self.init,
+            destroy_collective_group=self.destroy,
             is_group_initialized=lambda name: name in self.registry,
-            barrier=self.barrier, broadcast=self.broadcast,
+            barrier=self.barrier,
+            broadcast=self.broadcast,
         )
         self.collective_impl = SimpleNamespace(_group_mgr=SimpleNamespace())
         self.ray = SimpleNamespace(
-            get=self.get, get_runtime_context=lambda: SimpleNamespace(
+            get=self.get,
+            get_runtime_context=lambda: SimpleNamespace(
                 get_actor_id=lambda: self.current,
                 get_node_id=lambda: self.workers[self.current].node,
             ),
@@ -160,20 +165,26 @@ class _Runtime:
         cuda = SimpleNamespace(
             current_device=lambda: 0,
             get_device_properties=lambda device: SimpleNamespace(uuid=f"GPU-{self.workers[self.current].gpu}"),
-            empty_cache=lambda: None, synchronize=lambda: None,
+            empty_cache=lambda: None,
+            synchronize=lambda: None,
         )
         self.device_torch = SimpleNamespace(
             zeros=lambda size, **kwargs: torch.zeros(size, dtype=kwargs["dtype"]),
-            cuda=cuda, uint8=torch.uint8, bfloat16=torch.bfloat16,
+            cuda=cuda,
+            uint8=torch.uint8,
+            bfloat16=torch.bfloat16,
         )
         namespace = {
-            "asyncio": asyncio, "time": time, "uuid": uuid, "os": os, "dataclass": dataclass,
+            "asyncio": asyncio,
+            "time": time,
+            "uuid": uuid,
+            "os": os,
+            "dataclass": dataclass,
             "_PROCESS_INCARNATION": None,
-            "_NATIVE_CREATION_LOCK": threading.Lock(), "threading": threading,
+            "_NATIVE_CREATION_LOCK": threading.Lock(),
+            "threading": threading,
             "torch": self.device_torch,
-            "cp": SimpleNamespace(
-                zeros=self.device_torch.zeros, uint8=torch.uint8, asarray=lambda x: x
-            ),
+            "cp": SimpleNamespace(zeros=self.device_torch.zeros, uint8=torch.uint8, asarray=lambda x: x),
             "ray": self.ray,
             "collective": self.collective,
             "collective_impl": self.collective_impl,
@@ -182,7 +193,8 @@ class _Runtime:
             "record_sync_event": self.scoped_record_event,
             "current_trace": lambda: None,
             "zmq": SimpleNamespace(Context=lambda: _Context(self), PUB=1, SUB=2, IPV6=3, SUBSCRIBE=4, SNDMORE=5),
-            "get_free_port": lambda ip: (12345, None), "is_valid_ipv6_address": lambda ip: False,
+            "get_free_port": lambda ip: (12345, None),
+            "is_valid_ipv6_address": lambda ip: False,
             "logger": logging.getLogger(__name__),
         }
         _load(NCCL, {"MasterMetadata", "BroadcastOperation", "NCCLCheckpointEngine"}, namespace)
@@ -190,11 +202,14 @@ class _Runtime:
         self.engine_namespace = namespace
         self.registry_cls = SimpleNamespace(get=lambda backend: self.engine_cls)
         manager_namespace = {
-            "asyncio": asyncio, "time": time, "uuid": uuid,
+            "asyncio": asyncio,
+            "time": time,
+            "uuid": uuid,
             "ray": self.ray,
             "_CHECKPOINT_CLEANUP_TIMEOUT_SECONDS": 30.0,
             "logging": logging,
-            "import_external_libs": lambda _: None, "CheckpointEngineRegistry": self.registry_cls,
+            "import_external_libs": lambda _: None,
+            "CheckpointEngineRegistry": self.registry_cls,
             "record_sync_event": self.record_event,
             "current_trace": lambda: None,
         }
@@ -306,8 +321,11 @@ class _Runtime:
 
     def manager(self, actor, rollout, reuse=True, record=False):
         config = SimpleNamespace(
-            backend="nccl", custom_backend_module=None, reuse_group=reuse,
-            record_weight_sync=record, weight_sync_record_dir=str(self.record_dir) if record else None,
+            backend="nccl",
+            custom_backend_module=None,
+            reuse_group=reuse,
+            record_weight_sync=record,
+            weight_sync_record_dir=str(self.record_dir) if record else None,
         )
         return self.manager_cls(config, actor, [], rollout_wg=rollout)
 
@@ -379,13 +397,9 @@ def test_same_signature_retains_actual_objects_and_releases_each_buffer(tmp_path
     assert len([e for e in events if e["event"] == "native_communicator_create_success"]) == 3
     created = [e for e in events if e["event"] == "native_communicator_create_success"]
     assert all(e["evidence_scope"] == "native_create_call" and e["native_object_id"] for e in created)
+    assert all(e["evidence_scope"] == "registration_only" for e in events if e["event"] == "group_register_success")
     assert all(
-        e["evidence_scope"] == "registration_only"
-        for e in events if e["event"] == "group_register_success"
-    )
-    assert all(
-        e["evidence_scope"] == "barrier_after_native_create"
-        for e in events if e["event"] == "native_group_ready"
+        e["evidence_scope"] == "barrier_after_native_create" for e in events if e["event"] == "native_group_ready"
     )
     reused = [e for e in events if e["event"] == "native_group_reuse"]
     assert len(reused) == 3
@@ -404,7 +418,8 @@ def test_same_signature_retains_actual_objects_and_releases_each_buffer(tmp_path
     assert len([e for e in runtime.events if e["event"] == "native_group_destroy_success"]) == 3
     assert all(
         e["evidence_scope"] == "ray_group_destroy_and_native_map_release"
-        for e in runtime.events if e["event"] == "native_group_destroy_success"
+        for e in runtime.events
+        if e["event"] == "native_group_destroy_success"
     )
     assert len([e for e in runtime.events if e["event"] == "buffers_released"]) == 12
 
@@ -509,8 +524,7 @@ def test_partial_failures_close_every_participant_preserving_original_error(fail
     assert runtime.nccl_util.create_nccl_communicator == factory
     assert all(worker.engine._closed for worker in actor.workers + rollout.workers)
     assert all(
-        worker.engine.send_buf is None and worker.engine.recv_buf is None
-        for worker in actor.workers + rollout.workers
+        worker.engine.send_buf is None and worker.engine.recv_buf is None for worker in actor.workers + rollout.workers
     )
     assert all(comm.destroyed for comm in runtime.native_created)
     assert not [e for e in runtime.events if e["event"] == "sync_success"]
@@ -531,11 +545,13 @@ def test_native_destruction_failure_is_sticky_not_successful_unregister():
         _close(manager)
     assert runtime.registries["r0"] == {}  # Ray unregisters before calling the failing native destroy.
     assert not [
-        event for event in runtime.events
+        event
+        for event in runtime.events
         if event["event"] == "native_group_destroy_success" and event["member"]["actor_id"] == "r0"
     ]
     assert [
-        event for event in runtime.events
+        event
+        for event in runtime.events
         if event["event"] == "native_group_destroy_failure" and event["member"]["actor_id"] == "r0"
     ]
     assert not [e for e in runtime.events if e["event"] == "group_close_success"]
@@ -597,9 +613,7 @@ def test_actual_send_method_propagates_collective_failure_without_publishing_suc
     runtime.transfer_fail.add(sender.identity)
     with pytest.raises(RuntimeError, match="transfer failed"):
         asyncio.run(
-            sender.engine.send_weights(
-                iter([("weight", torch.arange(4, dtype=torch.float32))]), global_steps=17
-            )
+            sender.engine.send_weights(iter([("weight", torch.arange(4, dtype=torch.float32))]), global_steps=17)
         )
     _close(manager, "transfer_failure")
     assert sender.engine.send_buf is None and sender.engine.recv_buf is None
@@ -740,6 +754,7 @@ def test_rank_zero_partial_native_failure_never_claims_cleanup_success(failure, 
     sender = actor.workers[0]
     original_error = RuntimeError("native factory failed")
     if failure == "factory":
+
         def fail_factory(*args, **kwargs):
             raise original_error
 
@@ -753,11 +768,10 @@ def test_rank_zero_partial_native_failure_never_claims_cleanup_success(failure, 
         assert caught.value is original_error
     assert manager._close_error is not None
     assert "initialization resources cannot be confirmed released" in str(manager._close_error)
+    assert not [event for event in runtime.events if event["event"] in {"sync_success", "group_close_success"}]
     assert not [
-        event for event in runtime.events if event["event"] in {"sync_success", "group_close_success"}
-    ]
-    assert not [
-        event for event in runtime.events
+        event
+        for event in runtime.events
         if event["event"] == "native_group_destroy_success" and event["member"]["actor_id"] == sender.identity
     ]
     stores = [store for identity, store in runtime.stores if identity == sender.identity]
@@ -765,8 +779,7 @@ def test_rank_zero_partial_native_failure_never_claims_cleanup_success(failure, 
     assert all(comm.destroyed for comm in runtime.native_created)
     assert all(worker.engine._closed for worker in actor.workers + rollout.workers)
     assert all(
-        worker.engine.send_buf is None and worker.engine.recv_buf is None
-        for worker in actor.workers + rollout.workers
+        worker.engine.send_buf is None and worker.engine.recv_buf is None for worker in actor.workers + rollout.workers
     )
     attempts = list(runtime.destroy_attempts)
     calls = list(runtime.calls)
