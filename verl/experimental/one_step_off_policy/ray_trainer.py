@@ -1389,6 +1389,7 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
             return await self._apply_dynamic_resize_hard_switch_impl(
                 item=item,
                 required_action=required_action,
+                before_update=before_update,
                 checkpoint_step_folder=transient_folder,
                 transient=transient,
             )
@@ -1401,6 +1402,7 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
         *,
         item: dict[str, Any],
         required_action: str,
+        before_update: bool = False,
         checkpoint_step_folder: str | None = None,
         transient: bool = False,
     ) -> dict[str, float | str | int]:
@@ -1932,12 +1934,6 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
             self._balance_batch(batch, metrics=metrics)
         batch.meta_info["global_token_num"] = torch.sum(batch.batch["attention_mask"], dim=-1).tolist()
 
-        # Launch individual reward computations as each generation completes
-        future_reward = None
-
-        # Return the original, now-modified `batch` and the `future_reward`
-        return metrics, timing_raw, epoch, batch, future_reward
-
     async def _restore_startup_fused_batch(self, batch, metrics, timing_raw):
         """Restore the training split after generation, before balancing the retained rows."""
         layout = (self._active_actor_size(), self._active_rollout_size())
@@ -2274,7 +2270,6 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
                 self._fit_update_weights()
 
         # async next generation (the defer switch only applies before the last step)
-        defer = self._should_defer_next_rollout_for_resize() if not self.is_last_step else False
         submit_next = not self.is_last_step and (not defer or early is not None)
         if _trace is not None and not self.is_last_step:
             trace_reason = (
@@ -2291,9 +2286,9 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
                 reason=trace_reason,
             )
         if submit_next:
+            self._trace_batch_id = getattr(self, "_trace_batch_id", 0) + 1
+            next_batch_id = self._trace_batch_id
             if _trace is not None:
-                self._trace_batch_id = getattr(self, "_trace_batch_id", 0) + 1
-                next_batch_id = self._trace_batch_id
                 _trace.mark(
                     "gen_task_submit",
                     batch=next_batch_id,

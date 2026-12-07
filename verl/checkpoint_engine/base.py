@@ -711,7 +711,7 @@ class CheckpointEngineManager:
         # trace state is computed and the sync path is unchanged.
         trace = current_trace()
         if trace is None:
-            await self._update_weights_impl(global_steps)
+            await self._update_weights_impl(global_steps, weight_version=weight_version, trainer_step=trainer_step)
             return
 
         sync_id = uuid.uuid4().hex
@@ -721,7 +721,14 @@ class CheckpointEngineManager:
         status = "ok"
         trace.mark("sync_outer_begin", sync_id=sync_id, step=step, backend=backend, naive=naive)
         try:
-            await self._update_weights_impl(global_steps, trace=trace, sync_id=sync_id, step=step)
+            await self._update_weights_impl(
+                global_steps,
+                trace=trace,
+                sync_id=sync_id,
+                step=step,
+                weight_version=weight_version,
+                trainer_step=trainer_step,
+            )
         except BaseException:
             status = "error"
             raise
@@ -729,7 +736,14 @@ class CheckpointEngineManager:
             trace.mark("sync_outer_end", sync_id=sync_id, step=step, backend=backend, status=status)
 
     async def _update_weights_impl(
-        self, global_steps: int = None, *, trace=None, sync_id: str | None = None, step=None
+        self,
+        global_steps: int = None,
+        *,
+        trace=None,
+        sync_id: str | None = None,
+        step=None,
+        weight_version: int | None = None,
+        trainer_step: int | None = None,
     ):
         """The actual sync path, with optional trace marks between real operations."""
 

@@ -48,8 +48,10 @@ class _Cfg(SimpleNamespace):
 
 METHODS = (
     "fit",
+    "_fit_impl",
     "fit_step",
     "_fit_generate",
+    "_finish_rollout_batch",
     "_async_gen_next_batch",
     "_restore_startup_fused_batch",
 )

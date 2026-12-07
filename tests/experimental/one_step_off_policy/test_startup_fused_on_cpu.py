@@ -64,10 +64,12 @@ ROOT = Path(__file__).resolve().parents[3]
 SOURCE = ROOT / "verl/experimental/one_step_off_policy/ray_trainer.py"
 METHODS = (
     "fit",
+    "_fit_impl",
     "_async_gen_next_batch",
     "_restore_startup_fused_batch",
     "fit_step",
     "_fit_generate",
+    "_finish_rollout_batch",
 )
 CHECKPOINT_METHODS = (
     "_dynamic_resize_checkpoint_step_folder",

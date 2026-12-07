@@ -18,6 +18,8 @@ import ast
 import asyncio
 import logging
 import sys
+import time
+import os
 from contextlib import nullcontext
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -38,6 +40,8 @@ def _methods(path, owner, names, **namespace):
     cls.body = [n for n in cls.body if getattr(n, "name", None) in names]
     for node in cls.body:
         node.decorator_list = [d for d in node.decorator_list if isinstance(d, ast.Name) and d.id == "staticmethod"]
+    namespace.setdefault("time", time)
+    namespace.setdefault("os", os)
     exec(compile(ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[])), str(path), "exec"), namespace)
     return namespace[owner]
 
@@ -131,7 +135,7 @@ def test_fit_owns_release_and_never_masks_training_failure(failure):
 
 
 def test_failed_group_release_prevents_service_retirement():
-    cls = _methods(TRAINER, "OneStepOffRayTrainer", {"_destroy_dynamic_resize_runtime"})
+    cls = _methods(TRAINER, "OneStepOffRayTrainer", {"_destroy_dynamic_resize_runtime", "_reuse_agent_loop_workers"})
     trainer = cls()
     trainer._checkpoint_sync_active = True
     trainer.hybrid_engine = True

@@ -180,6 +180,7 @@ class _Runtime:
             "nccl_util": self.nccl_util,
             "patch": patch,
             "record_sync_event": self.scoped_record_event,
+            "current_trace": lambda: None,
             "zmq": SimpleNamespace(Context=lambda: _Context(self), PUB=1, SUB=2, IPV6=3, SUBSCRIBE=4, SNDMORE=5),
             "get_free_port": lambda ip: (12345, None), "is_valid_ipv6_address": lambda ip: False,
             "logger": logging.getLogger(__name__),
@@ -195,6 +196,7 @@ class _Runtime:
             "logging": logging,
             "import_external_libs": lambda _: None, "CheckpointEngineRegistry": self.registry_cls,
             "record_sync_event": self.record_event,
+            "current_trace": lambda: None,
         }
         _load(BASE, {"CheckpointEngineManager"}, manager_namespace)
         self.manager_cls = manager_namespace["CheckpointEngineManager"]
