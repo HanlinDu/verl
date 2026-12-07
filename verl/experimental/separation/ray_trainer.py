@@ -638,6 +638,8 @@ class SeparateRayPPOTrainer(RayPPOTrainer):
                 )
             with marked_timer("update_actor", timing_raw, color="red"):
                 actor_output = self._update_actor(batch)
+            if getattr(self, "_checkpoint_sync_active", False):
+                self._checkpoint_weight_version += 1
 
             self._trace_actor_version = _version_before + 1
             if _trace is not None:
@@ -662,7 +664,14 @@ class SeparateRayPPOTrainer(RayPPOTrainer):
             if _trace is not None:
                 _trace.mark("sync_begin", step=self.global_steps, weight_version=_before, target_version=_target)
             with marked_timer("update_weights", timing_raw, color="red"):
-                self.checkpoint_manager.update_weights(self.global_steps)
+                if getattr(self, "_checkpoint_sync_active", False):
+                    self.checkpoint_manager.update_weights(
+                        self.global_steps,
+                        weight_version=self._checkpoint_weight_version,
+                        trainer_step=self.global_steps,
+                    )
+                else:
+                    self.checkpoint_manager.update_weights(self.global_steps)
             self._trace_rollout_version = _target
             if _trace is not None:
                 _trace.mark("sync_end", step=self.global_steps, weight_version=_target, weight_version_before=_before)

@@ -303,6 +303,13 @@ checkpoint_engine:
   # in CheckpointEngineRegistry.
   custom_backend_module: null
 
+  # Opt-in current-member NCCL group ownership; disabled preserves old lifecycle.
+  reuse_group: false
+
+  # Independent observation switch for matched control/reuse runs.
+  record_weight_sync: false
+  weight_sync_record_dir: null
+
 # trace rollout data
 trace:
 

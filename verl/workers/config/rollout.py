@@ -143,6 +143,11 @@ class CheckpointEngineConfig(BaseConfig):
     # backend is instantiated, allowing custom backends to register themselves
     # in CheckpointEngineRegistry.
     custom_backend_module: Optional[str] = None
+    # Keep only the current healthy NCCL weight-transfer group across updates.
+    reuse_group: bool = False
+    # Observation is independent of reuse so both timing arms can record equally.
+    record_weight_sync: bool = False
+    weight_sync_record_dir: Optional[str] = None
 
 
 @dataclass

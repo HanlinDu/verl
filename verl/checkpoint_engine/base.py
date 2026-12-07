@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import asyncio
+import logging
+import time
 import uuid
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -20,6 +22,7 @@ from typing import Any, AsyncGenerator, Generator
 import ray
 import torch
 
+from verl.checkpoint_engine.weight_sync import apply_received_weights, record_sync_event
 from verl.single_controller.base import Worker
 from verl.single_controller.base.decorator import Dispatch, register
 from verl.single_controller.ray import RayClassWithInitArgs, RayWorkerGroup
@@ -323,6 +326,9 @@ class CheckpointEngineWorker(Worker):
 
     @register(dispatch_mode=Dispatch.ONE_TO_ALL, blocking=False)
     async def update_weights(self, global_steps: int = None, mode: str = "receive"):
+        if getattr(self.checkpoint_engine, "sync_context", None) is not None:
+            await apply_received_weights(self.checkpoint_engine, self.server_adapter, global_steps)
+            return
         weights = self.checkpoint_engine.receive_weights(global_steps=global_steps)
         await self.server_adapter.update_weights(weights, global_steps=global_steps)
 
@@ -389,9 +395,29 @@ class CheckpointEngineManager:
         self.actor_wg = actor_wg
         self.replicas = replicas
         self.rollout_wg = rollout_wg
+        self._managed_group = bool(
+            getattr(config, "reuse_group", False) or getattr(config, "record_weight_sync", False)
+        )
+        self._reuse_group = bool(getattr(config, "reuse_group", False))
+        if self._managed_group and (self.backend != "nccl" or config.custom_backend_module):
+            raise ValueError("Managed checkpoint groups require the builtin NCCL backend")
+        if getattr(config, "record_weight_sync", False) and not getattr(config, "weight_sync_record_dir", None):
+            raise ValueError("record_weight_sync requires weight_sync_record_dir")
+        self._group_generation = None
+        self._group_signature = None
+        self._owned_groups = None
+        self._bound_groups = None
+        self._bound_handles = None
+        self._owned_incarnations = None
+        self._closed = False
+        self._close_error = None
+        self._sync_context = None
+        self._sync_sequence = 0
 
     def build_process_group(self, rollout: RayWorkerGroup):
         """Build process group for actor worker group and rollout replicas."""
+        if self._managed_group:
+            return self._build_managed_process_group(rollout)
         actor_wg = self.actor_wg
 
         # 1. prepare all workers
@@ -417,12 +443,198 @@ class CheckpointEngineManager:
             actor_wg.execute_checkpoint_engine(**actor_wg_kwargs) + rollout.execute_checkpoint_engine(**rollout_kwargs)
         )
 
+    def _build_managed_process_group(self, rollout):
+        if self._closed:
+            raise RuntimeError("Checkpoint group manager is closed")
+        if self._sync_context is None:
+            raise RuntimeError("Managed checkpoint group requires an explicit weight sync context")
+        actor = self.actor_wg
+        if self._owned_groups is None:
+            # Snapshot the role views and handles before prepare. Later mutations must not redirect cleanup.
+            self._bound_groups = (actor, rollout)
+            self._bound_handles = (tuple(actor.workers), tuple(rollout.workers))
+            self._owned_groups = tuple(
+                view for group in (actor, rollout) for view in self._single_member_views(group)
+            )
+        elif self._bound_groups != (actor, rollout) or self._bound_handles != (
+            tuple(actor.workers), tuple(rollout.workers)
+        ):
+            raise RuntimeError("Checkpoint membership changed without closing the old manager")
+        metadata = ray.get(
+            actor.execute_checkpoint_engine(
+                method=["prepare"] * actor.world_size,
+                managed_group=[True] * actor.world_size,
+                role=["actor"] * actor.world_size,
+                role_rank=list(range(actor.world_size)),
+                sync_context=[self._sync_context] * actor.world_size,
+            )
+            + rollout.execute_checkpoint_engine(
+                method=["prepare"] * rollout.world_size,
+                managed_group=[True] * rollout.world_size,
+                role=["receiver"] * rollout.world_size,
+                role_rank=list(range(rollout.world_size)),
+                sync_context=[self._sync_context] * rollout.world_size,
+            )
+        )
+        expected = [("actor", i) for i in range(actor.world_size)] + [
+            ("receiver", i) for i in range(rollout.world_size)
+        ]
+        if len(metadata) != len(expected):
+            raise RuntimeError("Incomplete checkpoint group membership evidence")
+        members = []
+        for item, (role, index) in zip(metadata, expected, strict=True):
+            member = item["member"]
+            if member["role"] != role or member["role_rank"] != index:
+                raise RuntimeError("Checkpoint role order changed")
+            if member["is_master"] != (role == "actor" and index == 0):
+                raise RuntimeError("Checkpoint sender/receiver role ownership changed")
+            if member["transport"] != "ray_nccl_gpu_direct":
+                raise RuntimeError("Unsupported checkpoint transport membership")
+            for field in ("actor_id", "incarnation", "node_id", "physical_gpu_ids", "engine_id"):
+                if not member.get(field):
+                    raise RuntimeError(f"Missing checkpoint member identity: {field}")
+            members.append(member)
+        if self._owned_incarnations is None:
+            self._owned_incarnations = [member["incarnation"] for member in members]
+        if len({m["node_id"] for m in members}) != 1:
+            raise RuntimeError("Managed checkpoint groups only support a single node")
+        if len({m["actor_id"] for m in members}) != len(members):
+            raise RuntimeError("Duplicate actors in checkpoint group membership")
+        physical_slots = [(m["node_id"], tuple(m["physical_gpu_ids"])) for m in members]
+        if len(set(physical_slots)) != len(physical_slots):
+            raise RuntimeError("Managed checkpoint roles must occupy distinct physical GPUs")
+        names = {item["group_name"] for item in metadata}
+        if len(names) != 1:
+            raise RuntimeError("Checkpoint members disagree on group name")
+        # Includes every actor role, not only the rank-zero broadcaster.
+        signature = (members, metadata[0]["checkpoint_metadata"], names.pop())
+        states = [item["group_state"] for item in metadata]
+        if self._group_signature is not None and signature != self._group_signature:
+            raise RuntimeError("Checkpoint membership changed without controlled close")
+        fresh = all(state["status"] == "empty" for state in states)
+        if self._group_generation is None:
+            if not fresh:
+                raise RuntimeError("Unexpected preexisting checkpoint group")
+            action = "create"
+        elif fresh and not self._reuse_group:
+            action = "create"  # Observation-only preserves legacy per-sync destruction.
+        else:
+            if not all(
+                state["status"] == "healthy" and state["generation"] == self._group_generation for state in states
+            ):
+                raise RuntimeError("Checkpoint group lost healthy generation/native resources")
+            action = "reuse"
+        if action == "create":
+            self._group_generation = uuid.uuid4().hex
+        self._group_signature = signature
+        source = next(member for member in members if member["role"] == "actor" and member["role_rank"] == 0)
+        context = dict(
+            self._sync_context,
+            group_generation=self._group_generation,
+            group_name=signature[2],
+            group_action=action,
+            source_identity=source,
+        )
+        self._sync_context = context
+        record_sync_event(context, "group_membership", members=members, group_reused=action == "reuse")
+        actor_kwargs, rollout_kwargs = self.backend_cls.build_topology(
+            actor.world_size, rollout.world_size, [item["checkpoint_metadata"] for item in metadata]
+        )
+        for group, kwargs, offset in ((actor, actor_kwargs, 0), (rollout, rollout_kwargs, actor.world_size)):
+            kwargs["method"] = ["init_process_group"] * group.world_size
+            kwargs["reuse_group"] = [self._reuse_group] * group.world_size
+            kwargs["sync_context"] = [
+                dict(context, member=members[offset + i], rank=kwargs["rank"][i], world_size=kwargs["world_size"][i])
+                for i in range(group.world_size)
+            ]
+            for key, values in kwargs.items():
+                if len(values) != group.world_size:
+                    raise RuntimeError(f"Invalid checkpoint topology field {key}")
+        ray.get(actor.execute_checkpoint_engine(**actor_kwargs) + rollout.execute_checkpoint_engine(**rollout_kwargs))
+
+    @staticmethod
+    def _single_member_views(group):
+        """Create handle-backed one-member views without requiring Ray worker names."""
+        names = getattr(group, "_worker_names", None)
+        restore = not isinstance(names, list) or len(names) != group.world_size
+        if restore:
+            group._worker_names = [f"checkpoint_member_{index}" for index in range(group.world_size)]
+        try:
+            return tuple(group.subgroup([index]) for index in range(group.world_size))
+        finally:
+            if restore:
+                group._worker_names = names
+
+    @auto_await
+    async def close(self, reason: str = "shutdown"):
+        """Attempt every owned worker once within a shared 30-second budget; partial cleanup is a failure."""
+        if not self._managed_group:
+            return
+        if self._closed:
+            if self._close_error is not None:
+                raise self._close_error
+            return
+        self._closed = True
+        if self._owned_groups is None:
+            return
+        errors, refs = [], []
+        if self._owned_incarnations is None:
+            errors.append(RuntimeError("Cleanup cannot be confirmed without prepared member incarnations"))
+        deadline = time.monotonic() + 30.0  # Existing host cleanup budget.
+        offset = 0
+        for group in self._owned_groups:
+            try:
+                refs.extend(
+                    group.execute_checkpoint_engine(
+                        method=["close"] * group.world_size, reason=[reason] * group.world_size,
+                        expected_incarnation=(
+                            self._owned_incarnations[offset : offset + group.world_size]
+                            if self._owned_incarnations is not None else [None] * group.world_size
+                        ),
+                    )
+                )
+            except Exception as exc:
+                errors.append(exc)
+            offset += group.world_size
+        for ref in refs:
+            try:
+                ray.get(ref, timeout=max(0.0, deadline - time.monotonic()))
+            except Exception as exc:
+                errors.append(exc)
+        if errors:
+            self._close_error = RuntimeError(
+                f"Checkpoint group cleanup failed on {len(errors)} operation(s): {errors!r}"
+            )
+            try:
+                record_sync_event(
+                    self._sync_context, "group_close_failure", reason=reason, errors=[repr(e) for e in errors]
+                )
+            except Exception as recording_error:
+                if hasattr(self._close_error, "add_note"):
+                    self._close_error.add_note(f"Cleanup failure recording also failed: {recording_error!r}")
+                else:
+                    logging.exception("Checkpoint cleanup failure recording also failed")
+            raise self._close_error from errors[0]
+        try:
+            record_sync_event(self._sync_context, "group_close_success", reason=reason)
+        except Exception as exc:
+            self._close_error = exc
+            raise
+        self._owned_groups = None
+        self._group_signature = None
+        self._group_generation = None
+        self._owned_incarnations = None
+        self._bound_groups = None
+        self._bound_handles = None
+
     def add_replicas(self, replicas: list[RolloutReplica]):
         """Add rollout replicas to the manager for elastic scale up, will rebuild process group.
 
         Args:
             replicas: The list of rollout replicas to add.
         """
+        if self._managed_group and (self._owned_groups is not None or self._closed):
+            raise RuntimeError("Close the old checkpoint manager before changing replicas; create a new manager")
         self.replicas.extend(replicas)
 
     def remove_replicas(self, replicas: list[RolloutReplica]):
@@ -431,6 +643,8 @@ class CheckpointEngineManager:
         Args:
             replicas: The list of rollout replicas to remove.
         """
+        if self._managed_group and (self._owned_groups is not None or self._closed):
+            raise RuntimeError("Close the old checkpoint manager before changing replicas; create a new manager")
         replicas_set = set(replicas)
         self.replicas = [r for r in self.replicas if r not in replicas_set]
 
@@ -485,7 +699,9 @@ class CheckpointEngineManager:
         return bool(backend_kwargs.get("rebuild_group", False))
 
     @auto_await
-    async def update_weights(self, global_steps: int = None):
+    async def update_weights(
+        self, global_steps: int | None = None, *, weight_version: int | None = None, trainer_step: int | None = None
+    ):
         """Update weights from actor worker group to rollout replicas.
 
         Args:
@@ -521,6 +737,40 @@ class CheckpointEngineManager:
             if trace is not None:
                 trace.mark(name, sync_id=sync_id, step=step, **fields)
 
+        if self._managed_group:
+            if isinstance(weight_version, bool) or not isinstance(weight_version, int) or weight_version < 0:
+                raise ValueError("Managed checkpoint sync requires explicit nonnegative actual weight_version")
+            if self._closed:
+                raise RuntimeError("Checkpoint group manager is closed")
+            self._sync_sequence += 1
+            self._sync_context = {
+                "sync_id": uuid.uuid4().hex,
+                "sync_sequence": self._sync_sequence,
+                "weight_version": weight_version,
+                "trainer_step": trainer_step,
+                "legacy_global_steps": global_steps,
+                "record_dir": (
+                    self.config.weight_sync_record_dir if getattr(self.config, "record_weight_sync", False) else None
+                ),
+            }
+            try:
+                return await self._update_managed_weights(global_steps)
+            except BaseException as exc:
+                try:
+                    record_sync_event(self._sync_context, "sync_failure", error=repr(exc))
+                except Exception as recording_error:
+                    if hasattr(exc, "add_note"):
+                        exc.add_note(f"Checkpoint failure recording also failed: {recording_error!r}")
+                    else:
+                        logging.exception("Checkpoint failure recording also failed")
+                try:
+                    await self.close(reason="sync_failure")
+                except Exception as cleanup_error:
+                    if hasattr(exc, "add_note"):
+                        exc.add_note(f"Checkpoint cleanup also failed: {cleanup_error!r}")
+                    else:
+                        logging.exception("Checkpoint cleanup also failed")
+                raise
         # 0. update weights for sync training with colocated actor and rollout
         if self.backend == "naive":
             ray.get(self.actor_wg.update_weights(global_steps=global_steps, mode=self.backend))
@@ -573,6 +823,29 @@ class CheckpointEngineManager:
 
         # 8. resume all unfinished requests for partial rollout
         await self.resume_generation_replicas()
+
+    async def _update_managed_weights(self, global_steps):
+        # Same ordering, calls, and old labels as the disabled path. Failures never resume generation.
+        await self.abort_replicas()
+        rollout = self.rollout_wg
+        if rollout is None:
+            workers = [worker for replica in self.replicas for worker in replica.workers]
+            rollout = RayWorkerGroup(worker_handles=workers, ray_cls_with_init=RayClassWithInitArgs(cls=_worker_cls))
+            self.rollout_wg = rollout
+        await self.release_kv_cache_replicas()
+        self.build_process_group(rollout)
+        ray.get(
+            self.actor_wg.update_weights(global_steps=global_steps, mode=self.backend)
+            + rollout.update_weights(global_steps=global_steps, mode="receive")
+        )
+        ray.get(
+            self.actor_wg.execute_checkpoint_engine(["finalize"] * self.actor_wg.world_size)
+            + rollout.execute_checkpoint_engine(["finalize"] * rollout.world_size)
+        )
+        # Success is published only after kv-cache and generation state are restored as well.
+        await self.resume_kv_cache_replicas()
+        await self.resume_generation_replicas()
+        record_sync_event(self._sync_context, "sync_success")
 
 
 async def split_weight_chunks(

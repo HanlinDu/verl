@@ -149,6 +149,7 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
         self.hybrid_engine = config.actor_rollout_ref.hybrid_engine
         if self.hybrid_engine and not OmegaConf.select(config, "trainer.dynamic_resize.enable", default=False):
             raise ValueError("one-step-off hybrid workers require trainer.dynamic_resize.enable=true")
+        self._checkpoint_sync_active = self._validate_checkpoint_sync_config(config)
         if not self.hybrid_engine:
             role_worker_mapping.pop(Role.Rollout, None)
 
@@ -229,6 +230,35 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
         self._trace_actor_version = 0
         self._trace_batch_id = 0
         self._trace_active_batch = 0
+
+    @staticmethod
+    def _validate_checkpoint_sync_config(config) -> bool:
+        """Reject unsupported opt-in paths before constructing models or workers."""
+        prefix = "actor_rollout_ref.rollout.checkpoint_engine"
+        reuse = bool(OmegaConf.select(config, f"{prefix}.reuse_group", default=False))
+        record = bool(OmegaConf.select(config, f"{prefix}.record_weight_sync", default=False))
+        if not (reuse or record):
+            return False
+        supported = (
+            OmegaConf.select(config, f"{prefix}.backend") == "nccl"
+            and bool(OmegaConf.select(config, "actor_rollout_ref.hybrid_engine", default=False))
+            and OmegaConf.select(config, "actor_rollout_ref.rollout.name") == "vllm"
+            and int(OmegaConf.select(config, "trainer.nnodes", default=1)) == 1
+            and int(OmegaConf.select(config, "rollout.nnodes", default=1)) == 1
+            and bool(OmegaConf.select(config, "trainer.dynamic_resize.enable", default=False))
+            and bool(OmegaConf.select(config, "trainer.dynamic_resize.handoff.enable", default=False))
+            and OmegaConf.select(config, "trainer.dynamic_resize.handoff.backend") == "gpu_direct"
+            and not OmegaConf.select(config, f"{prefix}.custom_backend_module")
+            and not OmegaConf.select(config, "actor_rollout_ref.rollout.checkpoint_manager_class")
+        )
+        if not supported:
+            raise ValueError(
+                "checkpoint group reuse/observation requires builtin single-node hybrid vLLM NCCL GPU-direct"
+            )
+        directory = OmegaConf.select(config, f"{prefix}.weight_sync_record_dir")
+        if record and (not isinstance(directory, str) or not directory.strip()):
+            raise ValueError("record_weight_sync requires weight_sync_record_dir")
+        return True
 
     @staticmethod
     def _cfg_to_plain_dict(cfg) -> dict[str, Any]:
@@ -1107,6 +1137,9 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
                     await checkpoint_manager.sleep_replicas()
             except Exception as exc:
                 raise RuntimeError("Cannot resize before rollout replicas are quiescent") from exc
+            if getattr(self, "_checkpoint_sync_active", False):
+                # Keep old members reachable until their owned group is released.
+                await checkpoint_manager.close(reason="resize")
 
         if manager is not None and not reuse:
             self._kill_ray_actors(getattr(manager, "agent_loop_workers", []))
@@ -1450,7 +1483,14 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
             if before_update:
                 previous = self.global_steps - 1
                 version = previous if previous >= self.config.trainer.critic_warmup else 0
-            await self.checkpoint_manager.update_weights(version)
+            if getattr(self, "_checkpoint_sync_active", False):
+                await self.checkpoint_manager.update_weights(
+                    version,
+                    weight_version=self._checkpoint_weight_version,
+                    trainer_step=self.global_steps,
+                )
+            else:
+                await self.checkpoint_manager.update_weights(version)
         # The switch re-synced the live actor weights onto the rebuilt rollout;
         # record it so a following deferred submit reports the actual version.
         if getattr(self, "_trace", None) is not None:
@@ -1952,6 +1992,28 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
         return reward_tensor, reward_extra_info
 
     async def fit(self):
+        """Own opt-in groups through normal, early and exceptional training exit."""
+        if not getattr(self, "_checkpoint_sync_active", False):
+            return await self._fit_impl()
+        try:
+            result = await self._fit_impl()
+        except BaseException as error:
+            manager = getattr(self, "checkpoint_manager", None)
+            if manager is not None:
+                try:
+                    await manager.close(reason="training_error")
+                except BaseException as cleanup_error:
+                    if hasattr(error, "add_note"):
+                        error.add_note(f"Checkpoint group cleanup also failed: {cleanup_error!r}")
+                    logger.exception("Checkpoint group cleanup failed while stopping training")
+            raise
+        else:
+            manager = getattr(self, "checkpoint_manager", None)
+            if manager is not None:
+                await manager.close(reason="training_exit")
+            return result
+
+    async def _fit_impl(self):
         """
         The training loop of PPO.
         The driver process only need to call the compute functions of the worker group through RPC
@@ -1976,6 +2038,10 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
         self._startup_fused_first_batch_pending = os.environ.get("VERL_STARTUP_FUSED_FIRST_BATCH") == "1"
         if self._startup_fused_first_batch_pending and self.global_steps != 0:
             raise RuntimeError("startup-fused first batch requires a fresh training run")
+        if getattr(self, "_checkpoint_sync_active", False):
+            # A restored step names completed updates, excluding critic-only warmup.
+            first_actor_step = max(1, int(self.config.trainer.critic_warmup))
+            self._checkpoint_weight_version = max(0, int(self.global_steps) - first_actor_step + 1)
         self._fit_update_weights()
 
         # perform validation before training

@@ -315,6 +315,9 @@ actor_rollout_ref:
       update_weights_bucket_megabytes: 2048
       engine_kwargs: {}
       custom_backend_module: null
+      reuse_group: false
+      record_weight_sync: false
+      weight_sync_record_dir: null
     trace:
       _target_: verl.workers.config.TraceConfig
       project_name: ${oc.select:trainer.project_name,null}

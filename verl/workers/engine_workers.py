@@ -29,6 +29,12 @@ from tensordict import NonTensorData, TensorDict
 from torch.distributed.device_mesh import init_device_mesh
 
 from verl.checkpoint_engine import CheckpointEngineRegistry
+from verl.checkpoint_engine.weight_sync import (
+    WeightSyncManifest,
+    apply_received_weights,
+    record_sync_event,
+    record_sync_failure,
+)
 from verl.single_controller.base import Worker
 from verl.single_controller.base.decorator import Dispatch, make_nd_compute_dataproto_dispatch_fn, register
 from verl.trainer.distillation import distillation_ppo_loss, is_distillation_enabled
@@ -816,13 +822,19 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
             raise RuntimeError("checkpoint engine is not initialized on this hybrid worker")
 
         old_engine = self.checkpoint_engine
-        if hasattr(old_engine, "rebuild_group"):
+        managed_group = getattr(old_engine, "managed_group", False)
+        if managed_group:
+            # Close before entering the legacy finally/recreate path: a failed
+            # release must leave the old engine installed and prevent allocation.
+            old_engine.close(reason="reconfigure")
+        if not managed_group and hasattr(old_engine, "rebuild_group"):
             # Make finalize release a backend communicator that was created
             # with the previous topology, even when the original config used
             # rebuild_group=False for steady-state training.
             old_engine.rebuild_group = True
         try:
-            old_engine.finalize()
+            if not managed_group:
+                old_engine.finalize()
         except NotImplementedError:
             # The colocated ``naive`` backend has no communication group to
             # tear down.  Other backends use finalize() to release their old
@@ -1093,8 +1105,11 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         """
 
         if mode == "receive":
-            weights = self.checkpoint_engine.receive_weights(global_steps=global_steps)
-            await self.rollout.update_weights(weights, global_steps=global_steps)
+            if getattr(self.checkpoint_engine, "sync_context", None) is None:
+                weights = self.checkpoint_engine.receive_weights(global_steps=global_steps)
+                await self.rollout.update_weights(weights, global_steps=global_steps)
+            else:
+                await apply_received_weights(self.checkpoint_engine, self.rollout, global_steps)
             return
 
         # Resolve mode: "auto" falls back to config, explicit values take precedence
@@ -1103,7 +1118,45 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
         # 0. send_weights only for async training with disaggregated trainer and rollout
         if effective_mode != "naive":
             per_tensor_param, _ = self.actor.engine.get_per_tensor_param()
-            await self.checkpoint_engine.send_weights(per_tensor_param, global_steps=global_steps)
+            context = getattr(self.checkpoint_engine, "sync_context", None)
+            if context is None or self.checkpoint_engine.rank != 0:
+                await self.checkpoint_engine.send_weights(per_tensor_param, global_steps=global_steps)
+            else:
+                begin_error = None
+                try:
+                    record_sync_event(context, "weight_send_begin")
+                except BaseException as error:
+                    begin_error = error
+                manifest = (
+                    WeightSyncManifest()
+                    if begin_error is None and context.get("record_dir") is not None
+                    else None
+                )
+                weight_sync_error = None
+                try:
+                    weights = manifest.iter_weights(per_tensor_param) if manifest is not None else per_tensor_param
+                    await self.checkpoint_engine.send_weights(weights, global_steps=global_steps)
+                except BaseException as error:
+                    weight_sync_error = error
+                first_error = begin_error or (manifest.failure if manifest is not None else None) or weight_sync_error
+                if first_error is not None:
+                    if weight_sync_error is not None and weight_sync_error is not first_error:
+                        add_note = getattr(first_error, "add_note", None)
+                        if callable(add_note):
+                            add_note(f"Weight send also failed: {weight_sync_error!r}")
+                    record_sync_failure(context, "weight_send_failed", first_error)
+                    raise first_error
+
+                if manifest is not None:
+                    try:
+                        manifest.raise_observation_error()
+                    except BaseException as error:
+                        record_sync_failure(context, "weight_send_failed", error)
+                        raise
+                    fields = {"sent": manifest.summary()}
+                else:
+                    fields = {}
+                record_sync_event(context, "weight_send_complete", **fields)
             return
 
         set_expandable_segments(False)
