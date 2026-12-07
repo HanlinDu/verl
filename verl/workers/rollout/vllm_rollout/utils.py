@@ -25,8 +25,9 @@ from typing import Any, Literal, Optional, get_args
 import torch
 from vllm.outputs import RequestOutput
 
+from verl.checkpoint_engine.weight_sync import LoadedWeightObserver, record_sync_event, record_sync_failure
 from verl.plugin.platform import get_platform
-from verl.utils.device import is_npu_available
+from verl.utils.device import get_torch_device, is_npu_available
 from verl.utils.vllm import TensorLoRARequest, VLLMHijack
 from verl.utils.vllm.patch import patch_vllm_moe_model_weight_loader
 from verl.utils.vllm.vllm_fp8_utils import apply_vllm_fp8_patches, is_fp8_model, load_quanted_weights
@@ -239,7 +240,95 @@ class vLLMColocateWorkerExtension:
             # patch weight loader to support MoE model
             patch_vllm_moe_model_weight_loader(model)
 
-    def update_weights_from_ipc(self, peft_config: dict = None, base_sync_done=False, use_shm: bool = False):
+    def update_weights_from_ipc(
+        self,
+        peft_config: dict = None,
+        base_sync_done=False,
+        use_shm: bool = False,
+        weight_sync_context: dict = None,
+        weight_sync_skip_observation: bool = False,
+    ):
+        """Publish actual application evidence only after buckets and transforms."""
+        if weight_sync_context is None:
+            return self._update_weights_from_ipc(
+                peft_config=peft_config, base_sync_done=base_sync_done, use_shm=use_shm
+            )
+        if weight_sync_skip_observation:
+            # Helper-level begin recording failed: drain the existing protocol
+            # only. No load, observation, post-load transforms, or version.
+            return self._update_weights_from_ipc(
+                peft_config=peft_config,
+                base_sync_done=base_sync_done,
+                use_shm=use_shm,
+                weight_sync_skip_load=True,
+            )
+        # The existing collective RPC originates at one checkpoint receiver;
+        # its member/rank are not the identities of every inference subprocess.
+        context = dict(weight_sync_context)
+        for key in ("member", "rank"):
+            if key in context:
+                context[f"coordinator_{key}"] = context.pop(key)
+        device_uuid = None
+        if self.device is not None and self.device.type != "cpu" and not is_npu_available():
+            device_index = self.device.index if self.device.index is not None else get_torch_device().current_device()
+            device_uuid = get_device_uuid(device_index)
+        fields = {
+            "inference_local_rank": self.local_rank,
+            "inference_device": str(self.device),
+            "inference_device_uuid": device_uuid,
+        }
+        begin_error = None
+        try:
+            record_sync_event(context, "weight_apply_begin", **fields)
+        except BaseException as error:
+            begin_error = error
+        if begin_error is not None:
+            # The sender waits synchronously for every bucket ACK. Preserve the
+            # first observation error, but let the real receiver drain the wire
+            # without loading or publishing anything.
+            drain_error = None
+            try:
+                self._update_weights_from_ipc(
+                    peft_config=peft_config,
+                    base_sync_done=base_sync_done,
+                    use_shm=use_shm,
+                    weight_sync_skip_load=True,
+                )
+            except BaseException as error:
+                drain_error = error
+            if drain_error is not None:
+                add_note = getattr(begin_error, "add_note", None)
+                if callable(add_note):
+                    add_note(f"Weight bucket drain also failed: {drain_error!r}")
+                else:
+                    logger.exception("Weight bucket drain also failed; preserving original begin error")
+            record_sync_failure(context, "weight_apply_failed", begin_error, **fields)
+            raise begin_error
+        try:
+            observer = LoadedWeightObserver() if context.get("record_dir") is not None else None
+            self._update_weights_from_ipc(
+                peft_config=peft_config,
+                base_sync_done=base_sync_done,
+                use_shm=use_shm,
+                weight_sync_observer=observer,
+            )
+            evidence = observer.complete(self._iter_all_models()) if observer is not None else {}
+            record_sync_event(
+                context, "weight_apply_complete", applied_weight_version=context["weight_version"], **fields, **evidence
+            )
+            self.weight_version = context["weight_version"]
+        except BaseException as error:
+            record_sync_failure(context, "weight_apply_failed", error, **fields)
+            raise
+
+    def _update_weights_from_ipc(
+        self,
+        peft_config: dict = None,
+        base_sync_done=False,
+        use_shm: bool = False,
+        weight_sync_observer=None,
+        weight_sync_skip_load: bool = False,
+    ):
         """Update the weights of the rollout model."""
         from vllm.platforms import current_platform
 
@@ -248,30 +337,32 @@ class vLLMColocateWorkerExtension:
         if current_platform.device_type == "npu" and self.device is None:
             self.device = torch.device(f"npu:{self.local_rank}")
 
-        # In async mode, make sure the old lora is removed before adding the new one
-        if peft_config and base_sync_done:
-            self.remove_lora(VLLM_LORA_INT_ID)
+        if not weight_sync_skip_load:
+            # In async mode, make sure the old lora is removed before adding the new one
+            if peft_config and base_sync_done:
+                self.remove_lora(VLLM_LORA_INT_ID)
 
-        use_standard_weight_load = not (peft_config and base_sync_done) and not is_fp8_model(
-            self.model_runner.vllm_config
-        )
+            use_standard_weight_load = not (peft_config and base_sync_done) and not is_fp8_model(
+                self.model_runner.vllm_config
+            )
 
-        if self._is_qat_model:
-            # QAT (compressed-tensors): Prepare for weight loading BEFORE receiving any buckets
-            from verl.utils.qat import prepare_qat_for_load_weights
+            if self._is_qat_model:
+                # QAT (compressed-tensors): Prepare for weight loading BEFORE receiving any buckets
+                from verl.utils.qat import prepare_qat_for_load_weights
 
-            for model in self._iter_all_models():
-                prepare_qat_for_load_weights(model, device=self.device)
-            logger.info("QAT: prepare_qat_for_load_weights completed")
-        elif self._is_modelopt_qat:
-            from verl.utils.modelopt.vllm_modelopt_patch import prepare_modelopt_for_weight_reload
+                for model in self._iter_all_models():
+                    prepare_qat_for_load_weights(model, device=self.device)
+                logger.info("QAT: prepare_qat_for_load_weights completed")
+            elif self._is_modelopt_qat:
+                from verl.utils.modelopt.vllm_modelopt_patch import prepare_modelopt_for_weight_reload
 
-            prepare_modelopt_for_weight_reload(self.model_runner.model, device=self.device)
-            logger.info("ModelOpt: prepare_modelopt_for_weight_reload completed")
-        elif use_standard_weight_load:
-            # Re-apply here because async IPC weight sync can happen long after init and lose MoE weight_loader attrs.
-            for model in self._iter_all_models():
-                patch_vllm_moe_model_weight_loader(model)
+                prepare_modelopt_for_weight_reload(self.model_runner.model, device=self.device)
+                logger.info("ModelOpt: prepare_modelopt_for_weight_reload completed")
+            elif use_standard_weight_load:
+                # Re-apply here because async IPC weight sync can happen long
+                # after init and lose MoE weight_loader attrs.
+                for model in self._iter_all_models():
+                    patch_vllm_moe_model_weight_loader(model)
 
         assert self.device is not None
         receiver = BucketedWeightReceiver(
@@ -279,12 +370,47 @@ class vLLMColocateWorkerExtension:
             device=self.device,
             use_shm=use_shm,
         )
-        receiver.receive_weights(
-            on_bucket_received=lambda weights: self._update_weights(
-                weights, peft_config=peft_config, base_sync_done=base_sync_done
+        observation_error = None
+        if weight_sync_skip_load:
+            # Every callback return is followed by the receiver's ACK, so this
+            # drains the sender without loading or publishing anything.
+            receiver.receive_weights(on_bucket_received=lambda weights: None)
+        elif weight_sync_observer is None:
+            receiver.receive_weights(
+                on_bucket_received=lambda weights: self._update_weights(
+                    weights, peft_config=peft_config, base_sync_done=base_sync_done
+                )
             )
-        )
+        else:
 
+            def apply_bucket(weights):
+                nonlocal observation_error
+                if observation_error is not None:
+                    return
+                try:
+                    # Snapshot bounded source samples before the IPC bucket is reused.
+                    weight_sync_observer.observe_bucket(weights)
+                except BaseException as error:
+                    observation_error = error
+                    return
+                self._update_weights(weights, peft_config=peft_config, base_sync_done=base_sync_done)
+
+            try:
+                receiver.receive_weights(on_bucket_received=apply_bucket)
+            except BaseException as drain_error:
+                if observation_error is not None and drain_error is not observation_error:
+                    add_note = getattr(observation_error, "add_note", None)
+                    if callable(add_note):
+                        add_note(f"Weight bucket drain/cleanup also failed: {drain_error!r}")
+                    else:
+                        logger.exception("Weight bucket drain/cleanup also failed; preserving original sample error")
+                    raise observation_error from drain_error
+                raise
+            if observation_error is not None:
+                raise observation_error
+
+        if weight_sync_skip_load:
+            return
         if self._is_qat_model:
             # QAT (compressed-tensors): call process_weights_after_loading AFTER all buckets are received
             from verl.utils.qat import manual_process_weights_after_loading

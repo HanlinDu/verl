@@ -33,6 +33,8 @@ from verl.single_controller.ray.base import RayResourcePool, RayWorkerGroup, spl
 from verl.utils import normalize_token_ids
 from verl.utils.ray_utils import auto_await
 from verl.utils.rollout_trace import rollout_trace_op
+from verl.utils.unified_trace import attach_trace, current_trace
+from verl.utils.unified_trace_request import current_request_scope, trace_context
 from verl.workers.rollout.replica import RolloutReplica, TokenOutput, get_rollout_replica_class
 from verl.workers.rollout.utils import update_prometheus_config
 
@@ -67,6 +69,7 @@ class GlobalRequestLoadBalancer:
         servers: dict[str, ray.actor.ActorHandle],
         max_cache_size: int = DEFAULT_ROUTING_CACHE_SIZE,
         full_determinism: bool = False,
+        trace_context: dict | None = None,
     ):
         if not servers:
             raise ValueError("servers must be non-empty")
@@ -75,19 +78,27 @@ class GlobalRequestLoadBalancer:
         self._inflight_requests: dict[str, int] = {sid: 0 for sid in servers}
         self._request_id_to_server: LRUCache = LRUCache(maxsize=max_cache_size)
         self._full_determinism = full_determinism
+        self._trace = attach_trace(trace_context)
 
-    def acquire_server(self, request_id: str) -> tuple[str, ray.actor.ActorHandle]:
+    def acquire_server(self, request_id: str, trace_fields: dict | None = None) -> tuple[str, ray.actor.ActorHandle]:
         """Acquire a server for the given request (sticky + least-loaded).
 
-        Returns:
-            A tuple of ``(server_id, actor_handle)`` in a single atomic call.
+        Allocator-side ``allocator_recv``/``allocator_reply`` are emitted here,
+        not approximated by the client.  ``trace_fields`` is JSON serializable
+        request lineage supplied by the agent-loop worker.
         """
+        trace = self._trace
+        scope = trace_fields if trace is not None and trace_fields else None
+        if scope is not None:
+            trace.mark("allocator_recv", **scope, replica_id=None)
         # Try sticky session first
         if request_id in self._request_id_to_server:
             server_id = self._request_id_to_server[request_id]
             # Check if server is still in the active pool
             if server_id in self._inflight_requests:
                 self._inflight_requests[server_id] += 1
+                if scope is not None:
+                    trace.mark("allocator_reply", **scope, replica_id=server_id)
                 return server_id, self._servers[server_id]
             # Server was removed, clear stale cache entry and re-select
             del self._request_id_to_server[request_id]
@@ -107,7 +118,14 @@ class GlobalRequestLoadBalancer:
             server_id = candidates[0]
         self._request_id_to_server[request_id] = server_id
         self._inflight_requests[server_id] += 1
+        if scope is not None:
+            trace.mark("allocator_reply", **scope, replica_id=server_id)
         return server_id, self._servers[server_id]
+
+    def flush_trace(self) -> None:
+        """Publish allocator-side events at a batch boundary, never per request."""
+        if self._trace is not None:
+            self._trace.flush()
 
     def release_server(self, server_id: str) -> None:
         """Release a server after a request completes."""
@@ -186,9 +204,16 @@ class LLMServerClient:
         self.config = config
         self._load_balancer = load_balancer_handle
 
-    async def _acquire_server(self, request_id: str) -> tuple[str, ray.actor.ActorHandle]:
+    async def _acquire_server(
+        self, request_id: str, trace_fields: dict | None = None
+    ) -> tuple[str, ray.actor.ActorHandle]:
         # Atomic acquire: returns (server_id, handle) in one Ray RPC.
-        server_id, handle = await self._load_balancer.acquire_server.remote(request_id=request_id)
+        if trace_fields is None:
+            server_id, handle = await self._load_balancer.acquire_server.remote(request_id=request_id)
+        else:
+            server_id, handle = await self._load_balancer.acquire_server.remote(
+                request_id=request_id, trace_fields=trace_fields
+            )
         return server_id, handle
 
     def _release_server(self, server_id: str) -> None:
@@ -219,7 +244,30 @@ class LLMServerClient:
         Returns:
             TokenOutput | DiffusionOutput: token or diffusion output
         """
-        server_id, server = await self._acquire_server(request_id)
+        trace = current_trace()
+        scope = current_request_scope() if trace is not None else None
+        trace_fields = None
+        if scope is not None:
+            scope["turn"] = int(scope.get("turn", -1)) + 1
+            scope["prompt_tokens"] = len(prompt_ids)
+            scope["response_tokens"] = None
+            scope["replica_id"] = None
+            trace.mark("client_enter", **scope)
+            trace.mark("allocator_req", **scope)
+            trace_fields = {
+                "batch": scope["batch"],
+                "worker": scope["worker"],
+                "req": scope["req"],
+                "sample_index": scope["sample_index"],
+                "rollout_n": scope["rollout_n"],
+                "priority": scope["priority"],
+                "turn": scope["turn"],
+                "prompt_tokens": len(prompt_ids),
+            }
+        server_id, server = await self._acquire_server(request_id, trace_fields=trace_fields)
+        if scope is not None:
+            scope["replica_id"] = server_id
+            trace.mark("dispatch", **scope)
         try:
             multimodal_kwargs = {}
             if audio_data is not None:
@@ -231,6 +279,7 @@ class LLMServerClient:
             priority_kwargs = (
                 {"priority": priority} if priority != 0 and self.config.actor_rollout_ref.rollout.name == "vllm" else {}
             )
+
             output: TokenOutput = await server.generate.remote(
                 request_id=uuid4().hex,  # use new request_id for each turn
                 prompt_ids=prompt_ids,
@@ -244,6 +293,10 @@ class LLMServerClient:
             global_steps = output.extra_fields.get("global_steps")
             output.extra_fields.setdefault("min_global_steps", global_steps)
             output.extra_fields.setdefault("max_global_steps", global_steps)
+            if scope is not None:
+                scope["response_tokens"] = len(output.token_ids)
+                trace.mark("client_complete", **scope)
+                trace.mark("client_reply", **scope)
             return output
         finally:
             self._release_server(server_id)
@@ -529,6 +582,7 @@ class LLMServerManager:
             servers=dict(zip(self.server_addresses, self.server_handles, strict=True)),
             max_cache_size=DEFAULT_ROUTING_CACHE_SIZE,
             full_determinism=getattr(self.rollout_config, "full_determinism", False),
+            trace_context=trace_context(self.config),
         )
 
     def get_client(self, client_cls=LLMServerClient, **kwargs) -> LLMServerClient:

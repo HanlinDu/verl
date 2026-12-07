@@ -305,6 +305,42 @@ is the configuration and `shell/run_dynamic_resize.sh` a single-node example (en
 model, data, pool size and the switch schedule, and `VERL_RESIZE_VERIFY=1` its verification version; extra
 command-line arguments are forwarded to hydra).
 
+### Retain the first generation across startup resize
+
+For a fresh single-node eight-GPU dynamic-resize run, set `VERL_STARTUP_FUSED_FIRST_BATCH=1` in the trainer driver's environment. Configure `trainer.n_gpus_per_node=2`, `rollout.n_gpus_per_node=6`, the shared pool and hard switch, and `actor_rollout_ref.rollout.calculate_log_probs=true`. The flag defaults to off. Clear it to return to the ordinary startup path with your usual pool sizes.
+
+The first batch is generated once on the 2/6 split. After the responses and rollout log probabilities are joined to that batch, the trainer restores 4/4 before balancing rows or updating the actor. An incomplete batch or unsuccessful restore stops the run. Subsequent schedule entries use the ordinary training loop. This option targets fresh starts and does not select switch times or promise a speedup.
+
+The restore keeps the configured handoff semantics: `backend: gpu_direct` moves the live actor state without writing or reading a checkpoint, while checkpoint-backed handoff uses a transient checkpoint outside the resumable `global_step_<N>` namespace and removes it before training continues.
+
+### Measuring complete driver steps
+
+For comparable fixed and resizing runs, use the same `trainer.unified_trace.enable=true`
+override and a `trainer.default_local_dir` visible to all participating processes. Events
+are buffered and published under `unified-trace/<run_id>/`. On a CPU, run
+`python scripts/analyze_unified_trace.py <run-directory>` to validate the records and print JSON.
+Compare driver entry to the final step return, not container uptime. Generation can overlap
+the previous update; do not add a whole batch's generation to its consumer step. Update
+call latency is not per-device kernel time. The host exit status remains an independent check.
+Worker records distinguish the whole submitted batch (`batch_sample_count`) from the
+rows this worker received (`worker_sample_count`) and returned (`result_count`). The
+checker compares each worker with its own dispatch and distinct samples, not LLM turns.
+Old worker records with only `sample_count` do not prove the received count by themselves.
+
+To keep the agent-loop worker pool unchanged across a scheduled hybrid switch, add
+`+actor_rollout_ref.rollout.agent.reuse_on_resize=true`. It defaults to false (kill and recreate); true
+requires a quiescent rollout, the same manager, load balancer and worker actors, and otherwise stops the
+run. It is unsupported with a non-hybrid engine.
+
+`trainer.dynamic_resize.hard_switch.retain_batch_for_overlap=true` opts into an earlier decision
+for scheduled hard switches. The driver keeps the completed batch (including rollout probabilities),
+gates before sending the next batch, and partitions the rows on the layout that will train them.
+An accepted GPU-direct switch publishes the previous update once on the new layout, then dispatches
+the next batch before updating the actor. A rejection or unchanged target keeps the normal dispatch
+opportunity. There is no extra generation on the final step. Disk-backed migration is not supported
+at this boundary: its normal checkpoint would describe a step whose update has not completed.
+Without this option, the normal step-end switch and post-switch dispatch remain unchanged.
+
 ## Functional Support
 
 | Category           | Support Situation                                                                                               |
