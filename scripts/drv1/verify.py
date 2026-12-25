@@ -48,6 +48,17 @@ REPOSITORY = "HanlinDu/verl"
 SCHEMA = 2
 POLICY_PATH = "scripts/drv1/acceptance-policy.json"
 PROFILES = {"h20-8": ("H20", 1), "h20-16": ("H20", 2), "5090-8": ("5090", 1), "5090-16": ("5090", 2)}
+GPU_MODEL_ALIASES = {
+    "h20": ("h20", "nvidia h20"),
+    "5090": (
+        "5090",
+        "nvidia 5090",
+        "rtx 5090",
+        "geforce rtx 5090",
+        "nvidia rtx 5090",
+        "nvidia geforce rtx 5090",
+    ),
+}
 CASES = (
     "disabled",
     "fixed-layout",
@@ -858,6 +869,13 @@ def run_command(argv, log, timeout, extra_env=None):
     }
 
 
+def gpu_model_matches(value, model):
+    """Match explicit profile model aliases, never substrings of a different GPU SKU."""
+    if not isinstance(value, str) or not isinstance(model, str):
+        return False
+    return " ".join(value.casefold().split()) in GPU_MODEL_ALIASES.get(model.strip().casefold(), ())
+
+
 def physical_gpu_uuid(value):
     """Accept whole-device NVIDIA UUIDs, not logical ordinals or MIG slices."""
     if not isinstance(value, str) or not value.startswith("GPU-"):
@@ -1050,7 +1068,7 @@ def resource_baseline_errors(sample, probe, profile):
         errors.append("Observed physical GPUs differ from the eight-device NCCL probe")
     if set(expected.values()) != {sample["host"]}:
         errors.append("Observed host differs from the NCCL probe")
-    if any(model.lower() not in device["name"].lower() for device in devices):
+    if any(not gpu_model_matches(device["name"], model) for device in devices):
         errors.append("Observed GPU model differs from the profile")
     if any(device["compute_pids"] for device in devices):
         errors.append("The resource baseline is not idle; no workload was launched")
@@ -1523,7 +1541,7 @@ def probe_errors(probe, candidate, profile):
         local = [rank for rank in ranks if rank.get("host") == host]
         if {rank.get("local_rank") for rank in local} != set(range(8)) or any(
             not isinstance(rank.get("gpu"), str)
-            or model.lower() not in rank["gpu"].lower()
+            or not gpu_model_matches(rank["gpu"], model)
             or rank.get("tree") != candidate["tree"]
             or rank.get("sha") != candidate["merge_sha"]
             or rank.get("clean") is not True

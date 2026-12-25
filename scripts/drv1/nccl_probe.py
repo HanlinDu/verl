@@ -21,7 +21,7 @@ from pathlib import Path
 
 import torch
 import torch.distributed as dist
-from verify import PROFILES, SCHEMA, digest, identity, policy_digest, save, tool_digest
+from verify import PROFILES, SCHEMA, digest, gpu_model_matches, identity, policy_digest, save, tool_digest
 
 
 def main():
@@ -47,8 +47,8 @@ def main():
         if world != nodes * 8:
             raise RuntimeError("World size does not match the requested profile")
         gpu = torch.cuda.get_device_name(local_rank)
-        if model.lower() not in gpu.lower():
-            raise RuntimeError("Wrong GPU model for this profile: " + gpu)
+        if not gpu_model_matches(gpu, model):
+            raise RuntimeError(f"Wrong GPU model for this profile: {gpu}")
         gpu_uuid = getattr(torch.cuda.get_device_properties(local_rank), "uuid", None)
         if not gpu_uuid:
             raise RuntimeError("A physical GPU UUID is required; device indices are not identity evidence")

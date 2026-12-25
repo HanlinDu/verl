@@ -1707,6 +1707,55 @@ def resource_fixture():
     return baseline, probe
 
 
+@pytest.mark.parametrize(
+    "model,observed,expected",
+    [
+        ("H20", "H20", True),
+        ("H20", "NVIDIA H20", True),
+        ("H20", " nViDiA   H20 ", True),
+        ("5090", "5090", True),
+        ("5090", "NVIDIA 5090", True),
+        ("5090", "NVIDIA GeForce RTX 5090", True),
+        ("5090", "GeForce RTX 5090", True),
+        ("5090", "RTX 5090", True),
+        ("5090", "NVIDIA RTX 5090", True),
+        ("H20", "NVIDIA GH200", False),
+        ("H20", "NVIDIA H200", False),
+        ("H20", "NVIDIA H20D", False),
+        ("H20", "NVIDIA H20-compatible", False),
+        ("H20", "AMD H20", False),
+        ("5090", "NVIDIA GeForce RTX 5090 D", False),
+        ("5090", "NVIDIA GeForce RTX 5090D", False),
+        ("5090", "NVIDIA GeForce RTX 5090 Laptop GPU", False),
+        ("5090", "NVIDIA RTX 4090", False),
+        ("H20", None, False),
+        ("H20", 20, False),
+        ("H20", "", False),
+        ("unknown", "NVIDIA H20", False),
+    ],
+)
+def test_gpu_model_matching_uses_only_explicit_profile_aliases(model, observed, expected):
+    assert verify.gpu_model_matches(observed, model) is expected
+
+
+@pytest.mark.parametrize("stage", ["probe", "resources"])
+@pytest.mark.parametrize("observed_model", ["NVIDIA GH200", "NVIDIA H200", "NVIDIA H20D", "NVIDIA H20-compatible"])
+def test_gpu_model_admission_rejects_similar_sku_names(evidence, stage, observed_model):
+    if stage == "probe":
+        candidate, report, _directory, _reviews = gpu_fixture(evidence)
+        probe = copy.deepcopy(report["probe"])
+        probe["profile"] = "h20-8"
+        probe["ranks"] = probe["ranks"][:8]
+        assert verify.probe_errors(probe, candidate, "h20-8") == []
+        probe["ranks"][0]["gpu"] = observed_model
+        assert verify.probe_errors(probe, candidate, "h20-8")
+    else:
+        baseline, probe = resource_fixture()
+        assert verify.resource_baseline_errors(baseline, probe, "h20-8") == []
+        baseline["gpus"][0]["name"] = observed_model
+        assert verify.resource_baseline_errors(baseline, probe, "h20-8")
+
+
 def test_gpu_resource_parser_preserves_physical_identity_and_shared_pids():
     baseline, _probe = resource_fixture()
     devices = baseline["gpus"]
