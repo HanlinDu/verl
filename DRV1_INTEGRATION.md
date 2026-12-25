@@ -222,6 +222,9 @@ base/head/tree、工具或依赖锁变化后，旧报告必须重新验证。
 `nccl_probe.py` 在目标容器通过 `torchrun` 执行 NCCL payload 检查，记录实际 rank、
 节点、物理 GPU UUID 与源码身份。缺 UUID、错模型、重复 rank/设备或不同 checkout 都失败。
 不要用设备下标或 NVML 采样缺失值冒充物理卡身份。
+CUDA 返回的无前缀 UUID 只在生产端与 `nvidia-smi` 的完整物理卡查询匹配后，
+才转为规范的 `GPU-...`；原值同时保留在 `cuda_uuid`。MIG、未知设备、查询失败或重复记录均不回退。
+验收端仍要求规范物理卡 UUID，并按归一化后的身份拒绝重复，不能直接接受裸 CUDA UUID。
 
 训练计划必须包含以下全部臂，不能只留下原 #3 的三类：
 

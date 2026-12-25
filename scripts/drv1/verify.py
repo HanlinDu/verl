@@ -885,6 +885,26 @@ def physical_gpu_uuid(value):
     return value.lower()
 
 
+def cuda_physical_gpu_uuid(value):
+    """Normalize a CUDA UUID only after matching a live whole-device NVIDIA query."""
+    if not isinstance(value, str) or not value:
+        raise ValueError("A CUDA device UUID is required")
+    normalized = physical_gpu_uuid(value if value.startswith("GPU-") else "GPU-" + value)
+    query = subprocess.run(
+        ["nvidia-smi", "--query-gpu=uuid", "--format=csv,noheader,nounits"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
+    observed = [physical_gpu_uuid(row.strip()) for row in query.stdout.splitlines()]
+    if not observed or len(set(observed)) != len(observed):
+        raise ValueError("Physical GPU UUID query is empty or duplicated")
+    if normalized not in observed:
+        raise ValueError("CUDA UUID does not match an observed physical GPU")
+    return "GPU-" + normalized[4:]
+
+
 def parse_gpu_resources(gpu_text, process_text):
     """Parse complete device and compute-process queries without defaulting unavailable data to zero."""
     devices = {}
@@ -1534,8 +1554,11 @@ def probe_errors(probe, candidate, profile):
         or any(type(rank.get("rank")) is not int or type(rank.get("local_rank")) is not int for rank in ranks)
     ):
         errors.append("expected 8 GPUs per node on the requested distinct nodes")
-    identifiers = [rank.get("uuid") for rank in ranks]
-    if not all(isinstance(value, str) and value for value in identifiers) or len(set(identifiers)) != nodes * 8:
+    try:
+        identifiers = [physical_gpu_uuid(rank["uuid"]) for rank in ranks]
+    except ValueError:
+        return errors + ["physical GPU identities are malformed in the probe"]
+    if len(set(identifiers)) != nodes * 8:
         errors.append("physical GPU identities are missing or duplicated in the probe")
     for host in set(hosts):
         local = [rank for rank in ranks if rank.get("host") == host]

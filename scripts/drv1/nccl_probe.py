@@ -21,7 +21,17 @@ from pathlib import Path
 
 import torch
 import torch.distributed as dist
-from verify import PROFILES, SCHEMA, digest, gpu_model_matches, identity, policy_digest, save, tool_digest
+from verify import (
+    PROFILES,
+    SCHEMA,
+    cuda_physical_gpu_uuid,
+    digest,
+    gpu_model_matches,
+    identity,
+    policy_digest,
+    save,
+    tool_digest,
+)
 
 
 def main():
@@ -52,12 +62,14 @@ def main():
         gpu_uuid = getattr(torch.cuda.get_device_properties(local_rank), "uuid", None)
         if not gpu_uuid:
             raise RuntimeError("A physical GPU UUID is required; device indices are not identity evidence")
+        physical_uuid = cuda_physical_gpu_uuid(str(gpu_uuid))
         info = {
             "rank": rank,
             "local_rank": local_rank,
             "host": socket.gethostname(),
             "gpu": gpu,
-            "uuid": str(gpu_uuid),
+            "uuid": physical_uuid,
+            "cuda_uuid": str(gpu_uuid),
             "capability": list(torch.cuda.get_device_capability(local_rank)),
             **before,
         }

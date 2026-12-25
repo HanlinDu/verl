@@ -1756,6 +1756,117 @@ def test_gpu_model_admission_rejects_similar_sku_names(evidence, stage, observed
         assert verify.resource_baseline_errors(baseline, probe, "h20-8")
 
 
+@pytest.mark.parametrize(
+    "identifier",
+    [
+        "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        "GPU-not-a-uuid",
+        "0",
+        "MIG-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        "GPU-{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}",
+        "GPU-urn:uuid:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+    ],
+)
+def test_probe_rejects_nonphysical_uuid_records(evidence, identifier):
+    candidate, report, _directory, _reviews = gpu_fixture(evidence)
+    probe = report["probe"]
+    assert verify.probe_errors(probe, candidate, "h20-16") == []
+    probe["ranks"][0]["uuid"] = identifier
+    assert any("physical GPU" in error for error in verify.probe_errors(probe, candidate, "h20-16"))
+
+
+def test_probe_rejects_case_variant_duplicate_physical_uuids(evidence):
+    candidate, report, _directory, _reviews = gpu_fixture(evidence)
+    probe = report["probe"]
+    probe["ranks"][0]["uuid"] = "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    probe["ranks"][1]["uuid"] = "GPU-AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"
+    assert any("physical GPU" in error for error in verify.probe_errors(probe, candidate, "h20-16"))
+
+
+@pytest.mark.parametrize(
+    "identifier",
+    [
+        "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
+        "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        "GPU-AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
+    ],
+)
+def test_cuda_uuid_is_normalized_only_after_live_physical_match(monkeypatch, identifier):
+    canonical = "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    calls = []
+
+    def query(argv, **kwargs):
+        calls.append(argv)
+        assert argv == ["nvidia-smi", "--query-gpu=uuid", "--format=csv,noheader,nounits"]
+        assert kwargs == {"capture_output": True, "text": True, "timeout": 10, "check": True}
+        return subprocess.CompletedProcess(argv, 0, stdout=canonical + "\n")
+
+    monkeypatch.setattr(verify.subprocess, "run", query)
+    assert verify.cuda_physical_gpu_uuid(identifier) == canonical
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "identifier",
+    [None, 0, "", "0", "MIG-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "GPU-{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}"],
+)
+def test_malformed_cuda_uuid_never_uses_an_ordinal_fallback(monkeypatch, identifier):
+    monkeypatch.setattr(verify.subprocess, "run", lambda *_args, **_kwargs: pytest.fail("No fallback query"))
+    with pytest.raises(ValueError):
+        verify.cuda_physical_gpu_uuid(identifier)
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        "",
+        "\n",
+        "N/A\n",
+        "GPU-not-a-uuid\n",
+        "MIG-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\n",
+        "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\nGPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\n",
+        "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\nGPU-AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE\n",
+    ],
+)
+def test_cuda_uuid_rejects_missing_malformed_or_duplicate_physical_query(monkeypatch, output):
+    monkeypatch.setattr(
+        verify.subprocess, "run", lambda argv, **_kwargs: subprocess.CompletedProcess(argv, 0, stdout=output)
+    )
+    with pytest.raises(ValueError):
+        verify.cuda_physical_gpu_uuid("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+
+
+def test_cuda_uuid_must_not_substitute_another_observed_device(monkeypatch):
+    monkeypatch.setattr(
+        verify.subprocess,
+        "run",
+        lambda argv, **_kwargs: subprocess.CompletedProcess(
+            argv, 0, stdout="GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\n"
+        ),
+    )
+    with pytest.raises(ValueError, match="does not match an observed physical GPU"):
+        verify.cuda_physical_gpu_uuid("ffffffff-ffff-ffff-ffff-ffffffffffff")
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        subprocess.CalledProcessError(1, ["nvidia-smi"]),
+        subprocess.TimeoutExpired(["nvidia-smi"], 10),
+        FileNotFoundError("nvidia-smi"),
+    ],
+)
+def test_cuda_uuid_query_failures_are_not_reported_as_identity_success(monkeypatch, failure):
+    def query(*_args, **_kwargs):
+        raise failure
+
+    monkeypatch.setattr(verify.subprocess, "run", query)
+    with pytest.raises(type(failure)) as caught:
+        verify.cuda_physical_gpu_uuid("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+    assert caught.value is failure
+
+
 def test_gpu_resource_parser_preserves_physical_identity_and_shared_pids():
     baseline, _probe = resource_fixture()
     devices = baseline["gpus"]
