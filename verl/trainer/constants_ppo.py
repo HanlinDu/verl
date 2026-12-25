@@ -104,4 +104,16 @@ def get_ppo_ray_runtime_env(config=None):
     # Always forward these at call-time, not import-time.
     for key in ("PYTHONHASHSEED", "VERL_FULL_DETERMINISM", "VLLM_BATCH_INVARIANT"):
         runtime_env["env_vars"][key] = os.environ.get(key, "0")
+    from verl.utils.unified_trace import CASE_ENV_KEYS
+
+    for key in (
+        *CASE_ENV_KEYS,
+        "VERL_STARTUP_FUSED_FIRST_BATCH",
+        "VERL_RESIZE_VERIFY",
+        "VERL_CHECKPOINT_VERIFY",
+        "VERL_CHECKPOINT_VERIFY_DIR",
+        "DRV1_RESIZE_FAULT_JSON",
+    ):
+        if key in os.environ:
+            runtime_env["env_vars"][key] = os.environ[key]
     return runtime_env

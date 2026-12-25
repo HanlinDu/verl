@@ -147,12 +147,15 @@ def test_gpu_direct_hard_switch_moves_state_without_a_checkpoint_round_trip(earl
         Any=Any,
         time=time,
         marked_timer=marked_timer,
+        resize_trace_span=marked_timer,
         dynamic_resize_shared_pool_enabled=lambda config: True,
     )
     trainer = cls()
     trainer.config = SimpleNamespace(trainer=SimpleNamespace(critic_warmup=warmup))
     trainer.timing_raw = {}
     trainer.global_steps = 2
+    trainer._trace_actor_version = max(0, trainer.global_steps - max(1, warmup) + int(not early))
+    trainer._resize_trace_config = SimpleNamespace(enabled=False)
     trainer.hybrid_engine = True
     trainer._resize_controller = None
     trainer._active_dynamic_resize_topology = {"actor_size": 4, "rollout_size": 4}
@@ -178,7 +181,9 @@ def test_gpu_direct_hard_switch_moves_state_without_a_checkpoint_round_trip(earl
         trainer._latest_gpu_direct_resize_metrics = {"resize/gpu_direct_status": "moved"}
         trainer._latest_rollout_rebuild_metrics = {"resize/rollout_replicas_kept": 1.0}
 
-    async def update_weights(step):
+    async def update_weights(step, *, weight_version, trainer_step):
+        assert weight_version == trainer._trace_actor_version
+        assert trainer_step == trainer.global_steps
         events.append(("update_weights", step, dict(trainer._active_dynamic_resize_topology)))
 
     trainer._destroy_dynamic_resize_runtime = destroy
@@ -198,6 +203,80 @@ def test_gpu_direct_hard_switch_moves_state_without_a_checkpoint_round_trip(earl
     assert metrics["resize/gpu_direct_status"] == "moved"
     assert metrics["resize/rollout_replicas_kept"] == 1.0
     assert (metrics["resize/active_actor_size"], metrics["resize/active_rollout_size"]) == (6.0, 2.0)
+
+
+@pytest.mark.parametrize("role", ["actor", "critic"])
+@pytest.mark.parametrize("verified", [0, 1])
+def test_state_trace_uses_actual_transfer_results(role, verified):
+    method = f"_resize_{role}_runtime_gpu_direct"
+    trainer_type = _load_methods(
+        TRAINER, "OneStepOffRayTrainer", {method}, Any=Any, logger=SimpleNamespace(info=Mock(), debug=Mock())
+    )
+    trainer = trainer_type()
+    trainer.global_steps = 2
+    trainer._host_staging_config = SimpleNamespace(gpu_direct_low_memory=False)
+    trainer._active_actor_ranks = lambda: [0, 1]
+    results = [
+        {
+            "status": "member",
+            "rank": rank,
+            "tensor_count": 12,
+            "optimizer_tensor_count": 24,
+            "verified": verified,
+            "verified_scalar_count": 9,
+            "transfer_seconds": 0.1,
+        }
+        for rank in range(3)
+    ]
+    remote = Mock(return_value=results)
+    if role == "actor":
+        trainer._physical_actor_rollout_wg = SimpleNamespace(resize_actor_runtime=remote)
+    else:
+        trainer._physical_critic_wg = SimpleNamespace(resize_runtime=remote)
+    events = []
+    trainer._trace = SimpleNamespace(mark=lambda name, **fields: events.append({"name": name, **fields}))
+    metrics = getattr(trainer, method)([0, 1, 2])
+    assert remote.call_count == 1
+    assert events == [
+        {
+            "name": "resize_state_check",
+            "step": 2,
+            "role": role,
+            "old_ranks": [0, 1],
+            "new_ranks": [0, 1, 2],
+            "verified": verified,
+            "verified_scalar_count": 9,
+            "tensor_count": 12,
+            "optimizer_tensor_count": 24,
+        }
+    ]
+    key = "resize/gpu_direct_verified" if role == "actor" else "resize/gpu_direct_critic_verified"
+    assert metrics[key] == verified
+    assert metrics[key + "_scalar_count"] == 9
+
+
+def test_critic_trace_does_not_hide_inconsistent_tensor_counts():
+    trainer_type = _load_methods(
+        TRAINER,
+        "OneStepOffRayTrainer",
+        {"_resize_critic_runtime_gpu_direct"},
+        Any=Any,
+        logger=SimpleNamespace(info=Mock(), debug=Mock()),
+    )
+    trainer = trainer_type()
+    trainer._host_staging_config = SimpleNamespace(gpu_direct_low_memory=False)
+    trainer._active_actor_ranks = lambda: [0]
+    trainer._physical_critic_wg = SimpleNamespace(
+        resize_runtime=lambda *_args, **_kwargs: [
+            {"status": "member", "tensor_count": 1},
+            {"status": "member", "tensor_count": 2},
+        ]
+    )
+    trace = Mock()
+    trainer._trace = trace
+    with pytest.raises(RuntimeError, match="inconsistent tensor counts"):
+        trainer._resize_critic_runtime_gpu_direct([0, 1])
+    trace.mark.assert_not_called()
 
 
 def test_replicated_restore_uses_checkpoint_extra_without_touching_optimizer(tmp_path, monkeypatch):

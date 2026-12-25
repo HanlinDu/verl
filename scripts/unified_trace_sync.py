@@ -156,12 +156,14 @@ def analyze_sync(events):
     return sorted(spans, key=lambda row: row[1])
 
 
-def validate_expected_sync(events, fit, steps):
+def validate_expected_sync(events, fit, steps, *, interrupted_switch=None):
     """Check driver ``sync_begin``/``sync_end`` against the emitted ``sync_outer`` groups.
 
     Expected driver syncs are one per trained step (``step >= critic_warmup``)
     plus the pre-training startup sync at ``global_steps == 0`` when
     ``critic_warmup <= 0`` (or when ``fit["startup_sync_expected"]`` is set).
+    A retained-batch step may explicitly replace its ordinary sync with one
+    successful scheduled-switch publication of the actual pre-update version.
     Every driver sync must wrap exactly one ``sync_outer`` with the same step,
     source and time containment. Any remaining ``sync_outer`` is a switch extra
     sync and must lie inside a ``resize_switch_begin``/``resize_switch_end`` span.
@@ -175,6 +177,73 @@ def validate_expected_sync(events, fit, steps):
         expected.add(startup_step)
     else:
         expected.discard(startup_step)
+
+    replacements = _index(events, "sync_replaced_by_resize", "step")
+    for step, markers in replacements.items():
+        marker = _one(markers, f"sync_replaced_by_resize step={step}")
+        if type(step) is not int or step not in steps or marker.get("source") != driver:
+            raise ValueError(f"invalid replacement step/source for step {step}")
+        proposals = [
+            event
+            for event in events
+            if event["name"] == "resize_proposal" and event.get("step") == step and event.get("source") == driver
+        ]
+        proposal = _one(proposals, f"replacement resize_proposal step={step}")
+        if proposal.get("decision") != "accepted":
+            raise ValueError(f"replacement step {step} requires an accepted resize")
+        ready = _one(
+            [event for event in events if event["name"] == "train_batch_ready" and event.get("step") == step],
+            f"replacement train_batch_ready step={step}",
+        )
+        if ready.get("source") != driver or ready.get("batch") != marker.get("batch") or ready["ns"] > marker["ns"]:
+            raise ValueError(f"replacement step {step} has inconsistent retained batch")
+        switches = [event for event in events if event["name"] == "resize_switch_begin" and event.get("step") == step]
+        finishes = [event for event in events if event["name"] == "resize_switch_end" and event.get("step") == step]
+        switch = _one(switches, f"replacement resize_switch_begin step={step}")
+        finish = _one(finishes, f"replacement resize_switch_end step={step}")
+        if (
+            switch.get("source") != driver
+            or finish.get("source") != driver
+            or switch.get("switch_kind") != "scheduled"
+            or finish.get("switch_kind") != "scheduled"
+            or finish.get("success") is not True
+            or not proposal["ns"] <= switch["ns"] <= finish["ns"] <= marker["ns"]
+        ):
+            raise ValueError(f"replacement step {step} requires a successful scheduled switch")
+        publications = [
+            event
+            for event in events
+            if event["name"] == "sync_outer_begin" and switch["ns"] <= event["ns"] <= finish["ns"]
+        ]
+        publication = _one(publications, f"replacement sync_outer_begin step={step}")
+        completion = _one(
+            [
+                event
+                for event in events
+                if event["name"] == "sync_outer_end" and event.get("sync_id") == publication.get("sync_id")
+            ],
+            f"replacement sync_outer_end step={step}",
+        )
+        initial_version = fit.get("actor_updates_before", max(0, startup_step - max(1, critic_warmup) + 1))
+        if type(initial_version) is not int or initial_version < 0:
+            raise ValueError("invalid initial actor update count")
+        version = initial_version + sum(previous >= critic_warmup for previous in steps if previous < step)
+        if (
+            publication.get("source") != driver
+            or publication.get("trainer_step") != step
+            or type(publication.get("weight_version")) is not int
+            or type(marker.get("weight_version")) is not int
+            or publication.get("weight_version") != version
+            or marker.get("weight_version") != version
+            or completion.get("source") != driver
+            or completion.get("status") != "ok"
+            or not publication["ns"] <= completion["ns"] <= finish["ns"]
+        ):
+            raise ValueError(f"replacement step {step} has invalid weight publication")
+        updates = [event for event in events if event["name"] == "actor_update_begin" and event.get("step") == step]
+        if any(event["ns"] < marker["ns"] for event in updates):
+            raise ValueError(f"replacement step {step} must precede actor update")
+    expected.difference_update(replacements)
 
     begins = _index(events, "sync_begin", "step")
     ends = _index(events, "sync_end", "step")
@@ -217,10 +286,14 @@ def validate_expected_sync(events, fit, steps):
 
     switch_begins = sorted((e for e in events if e["name"] == "resize_switch_begin"), key=lambda e: e["ns"])
     switch_ends = sorted((e for e in events if e["name"] == "resize_switch_end"), key=lambda e: e["ns"])
-    if len(switch_begins) != len(switch_ends):
+    if interrupted_switch is not None:
+        if switch_begins != [interrupted_switch] or switch_ends:
+            raise ValueError("failure prefix must have only its explicitly interrupted switch")
+    elif len(switch_begins) != len(switch_ends):
         raise ValueError("unpaired resize_switch_begin/end")
     switch_spans = []
-    for begin, end in zip(switch_begins, switch_ends, strict=True):
+    completed_begins = [] if interrupted_switch is not None else switch_begins
+    for begin, end in zip(completed_begins, switch_ends, strict=True):
         if begin["ns"] > end["ns"]:
             raise ValueError("reversed resize switch")
         switch_spans.append((begin["ns"], end["ns"]))

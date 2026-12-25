@@ -429,7 +429,7 @@ boundary. Example:
 
 ```bash
 bash verl/experimental/one_step_off_policy/shell/run_dynamic_resize.sh \
-  +actor_rollout_ref.rollout.agent.reuse_on_resize=true
+  actor_rollout_ref.rollout.agent.reuse_on_resize=true
 ```
 
 ## Process groups and DTensor caches across resizes

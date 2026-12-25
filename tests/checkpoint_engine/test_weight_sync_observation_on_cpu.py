@@ -93,7 +93,16 @@ class _Model(torch.nn.Module):
         return loaded
 
 
-def _runtime(monkeypatch, *, transform=None, receive_error=None, event_recorder=None, sender_boundary=None):
+def _runtime(
+    monkeypatch,
+    *,
+    transform=None,
+    receive_error=None,
+    event_recorder=None,
+    sender_boundary=None,
+    device=None,
+    device_uuid_resolver=None,
+):
     """Run production adapter + loader; replace only IPC/vLLM service boundaries."""
     state = SimpleNamespace(buckets=[], rpc=[], labels=[], cache_clears=0, transforms=0, acks=0, callback_raised=False)
     model = _Model()
@@ -141,11 +150,14 @@ def _runtime(monkeypatch, *, transform=None, receive_error=None, event_recorder=
         apply_buffer_updates=buffers.apply_buffer_updates,
         is_fp8_model=lambda _: False,
         patch_vllm_moe_model_weight_loader=lambda _: None,
+        is_npu_available=False,
+        get_torch_device=lambda: SimpleNamespace(current_device=lambda: 1),
+        get_device_uuid=device_uuid_resolver or (lambda index: f"GPU-test-{index}"),
         logger=logging.getLogger(__name__),
     )
     loader = loader_cls()
     loader.model_runner = SimpleNamespace(model=model, vllm_config=SimpleNamespace())
-    loader.device, loader.local_rank = torch.device("cpu"), 0
+    loader.device, loader.local_rank = device if device is not None else torch.device("cpu"), 0
     loader._is_qat_model = loader._is_modelopt_qat = False
     loader._iter_all_models = lambda: iter([model])
     loader._iter_all_models_with_config = lambda: iter([(model, None)])
@@ -256,6 +268,67 @@ def test_actual_loaded_parameters_publish_independent_version_without_changing_l
     assert loaded["parameter_count"] == event["received"]["parameter_count"] == 2
     assert loaded["parameter_numel"] == event["received"]["parameter_numel"] == 7
     assert loaded["manifest"] == event["received"]["manifest"]
+
+
+@pytest.mark.parametrize(("device", "device_index"), [("cuda:3", 3), ("cuda", 1)])
+def test_cuda_observation_uses_boolean_platform_flag_and_actual_device_index(
+    monkeypatch, tmp_path, device, device_index
+):
+    model, loader, adapter, state = _runtime(monkeypatch, device=torch.device(device))
+    source = [("w", torch.ones(2, 3)), ("b", torch.tensor([4.0]))]
+    engine = _engine(source, _context(tmp_path))
+    asyncio.run(sync.apply_received_weights(engine, adapter, 17))
+    assert torch.equal(model.w, source[0][1])
+    assert state.acks == len(source)
+    assert loader.weight_version == adapter.weight_version == 3
+    event = next(item for item in _events(tmp_path) if item["event"] == "weight_apply_complete")
+    assert event["inference_device_uuid"] == f"GPU-test-{device_index}"
+    assert event["inference_device"] == device
+
+
+@pytest.mark.parametrize("error_type", [OSError, RuntimeError, KeyboardInterrupt, SystemExit])
+def test_device_identity_failure_drains_buckets_without_loading_or_publishing(monkeypatch, tmp_path, error_type):
+    original = error_type("device identity unavailable")
+
+    def fail(index):
+        raise original
+
+    model, loader, adapter, state = _runtime(monkeypatch, device=torch.device("cuda:0"), device_uuid_resolver=fail)
+    state.buckets = [[("w", torch.ones(2, 3))], [("b", torch.tensor([4.0]))]]
+    with pytest.raises(error_type) as raised:
+        loader.update_weights_from_ipc(weight_sync_context=_context(tmp_path))
+    assert raised.value is original
+    assert state.acks == 2
+    assert state.callback_raised is False
+    assert state.transforms == 0
+    assert torch.count_nonzero(model.w) == torch.count_nonzero(model.b) == 0
+    assert not hasattr(loader, "weight_version")
+    assert not hasattr(adapter, "weight_version")
+    events = _events(tmp_path)
+    assert [event["event"] for event in events] == ["weight_apply_failed"]
+    assert events[0]["error_type"] == error_type.__name__
+
+
+def test_device_identity_error_survives_secondary_drain_failure(monkeypatch, tmp_path):
+    original = OSError("device identity unavailable")
+
+    def fail(index):
+        raise original
+
+    model, loader, adapter, state = _runtime(
+        monkeypatch,
+        device=torch.device("cuda:0"),
+        device_uuid_resolver=fail,
+        receive_error=RuntimeError("secondary drain failure"),
+    )
+    state.buckets = [[("w", torch.ones(2, 3))], [("b", torch.tensor([4.0]))]]
+    with pytest.raises(OSError) as raised:
+        loader.update_weights_from_ipc(weight_sync_context=_context(tmp_path))
+    assert raised.value is original
+    assert any("secondary drain failure" in note for note in original.__notes__)
+    assert state.acks == 1
+    assert not hasattr(loader, "weight_version")
+    assert [event["event"] for event in _events(tmp_path)] == ["weight_apply_failed"]
 
 
 def test_disabled_path_keeps_exact_legacy_calls_and_never_samples(monkeypatch, tmp_path):

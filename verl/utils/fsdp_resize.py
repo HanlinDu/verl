@@ -44,6 +44,9 @@ How it works
 
 from __future__ import annotations
 
+import json
+import os
+import re
 import time
 from dataclasses import dataclass
 from math import prod
@@ -55,6 +58,88 @@ from torch.distributed.fsdp import FSDPModule
 from torch.distributed.tensor import DTensor, Replicate, Shard
 
 from verl.utils.device import get_torch_device
+
+
+def _resize_fault_clock_identity():
+    """Read the selected fault process's real monotonic clock domain."""
+    from verl.utils.unified_trace import time_namespace_identity
+
+    with open("/proc/sys/kernel/random/boot_id", encoding="utf-8") as stream:
+        boot_id = stream.read().strip()
+    if re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", boot_id) is None:
+        raise RuntimeError("Fault receipt requires a real Linux boot identity")
+    return {"boot_id": boot_id, "time_namespace": time_namespace_identity()}
+
+
+def inject_resize_precheck_failure(old_ranks, new_ranks, rank):
+    """Inject one explicitly bound verification fault before any target runtime is built."""
+    encoded = os.environ.get("DRV1_RESIZE_FAULT_JSON")
+    if encoded is None:
+        return
+
+    def unique_fields(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise ValueError("Duplicate resize fault plan field")
+            result[key] = value
+        return result
+
+    plan = json.loads(encoded, object_pairs_hook=unique_fields)
+    fields = {"schema", "scope", "run_id", "rank", "old_ranks", "new_ranks", "record_dir"}
+    if not isinstance(plan, dict) or set(plan) != fields:
+        raise ValueError("Invalid resize fault plan fields")
+    if (
+        type(plan["schema"]) is not int
+        or plan["schema"] != 1
+        or not isinstance(plan["scope"], str)
+        or plan["scope"] not in {"diagnostic", "candidate"}
+        or not isinstance(plan["run_id"], str)
+        or re.fullmatch(r"[0-9a-f]{32}", plan["run_id"]) is None
+        or type(plan["rank"]) is not int
+        or not isinstance(plan["record_dir"], str)
+        or not os.path.isabs(plan["record_dir"])
+    ):
+        raise ValueError("Invalid resize fault plan identity")
+    world_size = dist.get_world_size()
+    for key in ("old_ranks", "new_ranks"):
+        ranks = plan[key]
+        if (
+            not isinstance(ranks, list)
+            or not ranks
+            or any(type(member) is not int or member < 0 or member >= world_size for member in ranks)
+            or ranks != sorted(set(ranks))
+        ):
+            raise ValueError("Invalid resize fault topology")
+    if plan["old_ranks"] == plan["new_ranks"] or plan["rank"] not in plan["new_ranks"]:
+        raise ValueError("Resize fault must target a joining/member precheck")
+    from verl.utils.unified_trace import case_binding_from_environment
+
+    binding = case_binding_from_environment()
+    if plan["scope"] == "candidate":
+        if binding is None or binding["case"] != "failure-cleanup" or binding["run_id"] != plan["run_id"]:
+            raise ValueError("Resize fault does not belong to the bound failure-cleanup case")
+    elif binding is not None:
+        raise ValueError("Diagnostic faults cannot run inside a bound acceptance case")
+    if rank != plan["rank"] or list(old_ranks) != plan["old_ranks"] or list(new_ranks) != plan["new_ranks"]:
+        return
+    message = f"DRV1_RESIZE_PRECHECK_FAULT:{plan['run_id']}:rank{rank}"
+    record = {
+        **plan,
+        **_resize_fault_clock_identity(),
+        "injection_point": "precheck-before-target-build",
+        "world_size": world_size,
+        "monotonic_ns": time.monotonic_ns(),
+        "error_type": "RuntimeError",
+        "message": message,
+        "case_binding": binding,
+    }
+    os.makedirs(plan["record_dir"], exist_ok=True)
+    filename = os.path.join(plan["record_dir"], f"resize-fault-{plan['run_id']}-rank{rank}.json")
+    with open(filename, "x", encoding="utf-8") as stream:
+        json.dump(record, stream, sort_keys=True, allow_nan=False)
+        stream.write("\n")
+    raise RuntimeError(message)
 
 
 def compute_1d_shard_range(dim_size: int, world_size: int, rank: int) -> tuple[int, int]:

@@ -41,6 +41,7 @@ class OneStepTaskRunner:
         from omegaconf import OmegaConf, open_dict
 
         from verl.utils.fs import copy_to_local
+        from verl.utils.unified_trace import flush_trace, redact_config
 
         # Driver origin: set the clock before any resolution/mutation so the
         # same process re-attaching via attach_trace(context) keeps this
@@ -51,9 +52,12 @@ class OneStepTaskRunner:
                 config.trainer.unified_trace.context = dict(trace.context)
         OmegaConf.resolve(config)
         try:
+            resolved_config = OmegaConf.to_container(config, resolve=True)
+            if trace is not None:
+                trace.write_resolved_config(resolved_config)
             print(f"TaskRunner hostname: {socket.gethostname()}, PID: {os.getpid()}")
 
-            pprint(OmegaConf.to_container(config, resolve=True))
+            pprint(redact_config(resolved_config)[0])
 
             use_hybrid_worker = bool(config.actor_rollout_ref.hybrid_engine) and bool(
                 OmegaConf.select(config, "trainer.dynamic_resize.enable", default=False)
@@ -126,10 +130,11 @@ class OneStepTaskRunner:
             trainer.init_workers()
             # Start the training process.
             asyncio.run(trainer.fit())
-        finally:
-            # Publish all buffered driver events before the worker runtime is torn down.
-            if trace is not None:
-                trace.flush()
+        except BaseException as error:
+            flush_trace(trace, error)
+            raise
+        else:
+            flush_trace(trace)
 
 
 @hydra.main(config_path="config", config_name="one_step_off_ppo_trainer", version_base=None)

@@ -268,17 +268,18 @@ class vLLMColocateWorkerExtension:
         for key in ("member", "rank"):
             if key in context:
                 context[f"coordinator_{key}"] = context.pop(key)
-        device_uuid = None
-        if self.device is not None and self.device.type != "cpu" and not is_npu_available():
-            device_index = self.device.index if self.device.index is not None else get_torch_device().current_device()
-            device_uuid = get_device_uuid(device_index)
         fields = {
             "inference_local_rank": self.local_rank,
             "inference_device": str(self.device),
-            "inference_device_uuid": device_uuid,
+            "inference_device_uuid": None,
         }
         begin_error = None
         try:
+            if self.device is not None and self.device.type != "cpu" and not is_npu_available:
+                device_index = (
+                    self.device.index if self.device.index is not None else get_torch_device().current_device()
+                )
+                fields["inference_device_uuid"] = get_device_uuid(device_index)
             record_sync_event(context, "weight_apply_begin", **fields)
         except BaseException as error:
             begin_error = error

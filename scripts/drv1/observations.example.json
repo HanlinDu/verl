@@ -1,0 +1,21 @@
+{
+  "candidate": {},
+  "profiles": {
+    "h20-8": {
+      "resize": {
+        "run_id": "",
+        "log_sha256": "",
+        "case_sha256": "",
+        "reviewed_by": "",
+        "notes": "Fill only after reading the raw records for this exact run; add every required case and profile.",
+        "batch_once": false,
+        "weights_consistent": false,
+        "state_consistent": false,
+        "finite_loss": false,
+        "trace_complete": false,
+        "resources_released": false,
+        "post_resize_training": false
+      }
+    }
+  }
+}

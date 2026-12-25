@@ -1025,9 +1025,7 @@ class RayPPOTrainer:
 
         # save dataloader
         local_mkdir_safe(local_global_step_folder)
-        dataloader_local_path = os.path.join(local_global_step_folder, "data.pt")
-        dataloader_state_dict = self.train_dataloader.state_dict()
-        torch.save(dataloader_state_dict, dataloader_local_path)
+        self._save_dataloader_checkpoint(local_global_step_folder)
 
         # latest checkpointed iteration tracker (for atomic usage)
         if (
@@ -1044,6 +1042,11 @@ class RayPPOTrainer:
         )
         with open(local_latest_checkpointed_iteration, "w") as f:
             f.write(str(self.global_steps))
+
+    def _save_dataloader_checkpoint(self, checkpoint_folder):
+        """Save the current loader position; pipelined trainers can define a consumed boundary."""
+        dataloader_local_path = os.path.join(checkpoint_folder, "data.pt")
+        torch.save(self.train_dataloader.state_dict(), dataloader_local_path)
 
     def _load_checkpoint(self):
         if self.config.trainer.resume_mode == "disable":
@@ -1093,9 +1096,11 @@ class RayPPOTrainer:
                 critic_path, del_local_after_load=self.config.trainer.del_local_ckpt_after_load
             )
 
-        # load dataloader,
-        # TODO: from remote not implemented yet
-        dataloader_local_path = os.path.join(global_step_folder, "data.pt")
+        self._load_dataloader_checkpoint(global_step_folder)
+
+    def _load_dataloader_checkpoint(self, checkpoint_folder):
+        """Restore the legacy loader behavior unless a trainer defines a stronger checkpoint contract."""
+        dataloader_local_path = os.path.join(checkpoint_folder, "data.pt")
         if os.path.exists(dataloader_local_path):
             steps_per_epoch = len(self.train_dataloader)
             at_epoch_boundary = steps_per_epoch > 0 and self.global_steps % steps_per_epoch == 0

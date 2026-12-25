@@ -12,20 +12,24 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import hashlib
 import json
 import logging
+import math
 import os
 import warnings
 from dataclasses import asdict, dataclass
 from glob import glob
 from typing import Optional
 
+import numpy as np
 import torch
 import torch.distributed
 from accelerate import init_empty_weights
 from omegaconf import DictConfig
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 from torch.distributed.fsdp import ShardedOptimStateDictConfig, ShardedStateDictConfig, StateDictType
+from torch.distributed.tensor import DTensor
 from transformers import GenerationConfig, PreTrainedTokenizer, ProcessorMixin
 from transformers.dynamic_module_utils import custom_object_save
 
@@ -43,6 +47,77 @@ logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 
 _DYNAMIC_RESIZE_FULL_MODEL = "dynamic_resize_full_model.pt"
 _DYNAMIC_RESIZE_OPTIMIZER_STATUS_PREFIX = "dynamic_resize_optimizer_restore_status"
+
+
+def checkpoint_state_signature(value):
+    """Hash complete local state values without resolving serialized process-group handles."""
+    counts = {"tensors": 0, "tensor_elements": 0, "tensor_bytes": 0, "arrays": 0, "scalars": 0}
+
+    def normalize(item):
+        if isinstance(item, torch.Tensor | DTensor):
+            local = item.to_local() if isinstance(item, DTensor) else item
+            local = local.detach().resolve_conj().resolve_neg().contiguous()
+            if (local.is_floating_point() or local.is_complex()) and not bool(torch.isfinite(local).all()):
+                raise ValueError("Checkpoint tensor contains non-finite values")
+            contents = local.reshape(-1).view(torch.uint8).cpu().numpy()
+            counts["tensors"] += 1
+            counts["tensor_elements"] += local.numel()
+            counts["tensor_bytes"] += contents.nbytes
+            result = {
+                "kind": "tensor",
+                "dtype": str(item.dtype),
+                "shape": list(item.shape),
+                "local_shape": list(local.shape),
+                "sha256": hashlib.sha256(memoryview(contents)).hexdigest(),
+            }
+            if isinstance(item, DTensor):
+                result["placements"] = [str(placement) for placement in item.placements]
+                result["mesh"] = item.device_mesh.mesh.tolist()
+            return result
+        if isinstance(item, np.ndarray):
+            if item.dtype.hasobject or item.dtype.fields is not None:
+                raise TypeError("Object or structured arrays cannot provide checkpoint state evidence")
+            if np.issubdtype(item.dtype, np.inexact) and not bool(np.isfinite(item).all()):
+                raise ValueError("Checkpoint array contains non-finite values")
+            counts["arrays"] += 1
+            return {
+                "kind": "array",
+                "dtype": item.dtype.str,
+                "shape": list(item.shape),
+                "sha256": hashlib.sha256(item.tobytes(order="C")).hexdigest(),
+            }
+        if isinstance(item, np.generic):
+            return {"kind": str(item.dtype), "value": normalize(item.item())}
+        if isinstance(item, dict):
+            if any(type(key) not in (str, int) for key in item):
+                raise TypeError("Checkpoint state mapping has unsupported keys")
+            return {
+                "kind": "mapping",
+                "items": [
+                    [normalize(key), normalize(item[key])]
+                    for key in sorted(item, key=lambda key: (type(key).__name__, str(key)))
+                ],
+            }
+        if isinstance(item, tuple | list):
+            return {"kind": type(item).__name__, "items": [normalize(entry) for entry in item]}
+        if item is None or type(item) in (str, bool, int, float):
+            if type(item) is float and not math.isfinite(item):
+                raise ValueError("Checkpoint scalar contains a non-finite value")
+            counts["scalars"] += 1
+            return {"kind": type(item).__name__, "value": item}
+        raise TypeError(f"Unsupported checkpoint state value: {type(item).__name__}")
+
+    tree = normalize(value)
+    payload = json.dumps(tree, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    return {"algorithm": "sha256-full-local-state-v1", "sha256": hashlib.sha256(payload).hexdigest(), **counts}
+
+
+def verify_checkpoint_state(expected_signature, actual, component):
+    """Require exact local values, layouts, dtypes and scalar state after loading."""
+    actual_signature = checkpoint_state_signature(actual)
+    if actual_signature != expected_signature:
+        raise RuntimeError(f"Checkpoint {component} state differs after loading")
+    return actual_signature
 
 
 def dynamic_resize_optimizer_status_path(local_path: str, rank: int) -> str:
@@ -176,7 +251,7 @@ class FSDPCheckpointManager(BaseCheckpointManager):
         )
         return lora_meta_path
 
-    def _load_extra_state(self, local_path: str) -> str | None:
+    def _load_extra_state(self, local_path: str, verification=None) -> str | None:
         if not self.should_load_extra:
             return
         remote_extra_state_path = os.path.join(
@@ -188,6 +263,14 @@ class FSDPCheckpointManager(BaseCheckpointManager):
                 remote_extra_state_path = extra_candidates[0]
         local_extra_state_path = copy_to_local(remote_extra_state_path)
         extra_state_dict = torch.load(local_extra_state_path, weights_only=False)
+        expected_rng = (
+            checkpoint_state_signature(extra_state_dict["rng"])
+            if verification is not None and "rng" in extra_state_dict
+            else None
+        )
+        expected_scheduler = (
+            checkpoint_state_signature(extra_state_dict["lr_scheduler"]) if verification is not None else None
+        )
         # recover random state
         if "rng" in extra_state_dict:
             # 'rng' may not exist for backward compatibility
@@ -198,6 +281,13 @@ class FSDPCheckpointManager(BaseCheckpointManager):
         if lr_scheduler_state_dict is not None and self.lr_scheduler is not None:
             self.lr_scheduler.load_state_dict(lr_scheduler_state_dict)
             log_with_rank(f"Loaded lr_scheduler from {remote_extra_state_path}", rank=self.rank, logger=logger)
+        if verification is not None:
+            if expected_rng is None or self.lr_scheduler is None or lr_scheduler_state_dict is None:
+                raise RuntimeError("Strict checkpoint verification requires scheduler and RNG state")
+            verification["lr_scheduler"] = verify_checkpoint_state(
+                expected_scheduler, self.lr_scheduler.state_dict(), "lr_scheduler"
+            )
+            verification["rng"] = verify_checkpoint_state(expected_rng, self.get_rng_state(), "rng")
         return local_extra_state_path
 
     def load_replicated_state(self, local_path: str) -> None:
@@ -220,6 +310,21 @@ class FSDPCheckpointManager(BaseCheckpointManager):
         """
         if local_path is None:
             return
+        verification = None
+        verification_directory = os.environ.get("VERL_CHECKPOINT_VERIFY_DIR")
+        if os.environ.get("VERL_CHECKPOINT_VERIFY") == "1":
+            if (
+                not all((self.should_load_model, self.should_load_optimizer, self.should_load_extra))
+                or fsdp_version(self.model) != 2
+                or not verification_directory
+                or not os.path.isabs(verification_directory)
+            ):
+                raise ValueError("Strict checkpoint verification requires FSDP2, complete state and an absolute output")
+            for component in ("model", "optim", "extra_state"):
+                filename = os.path.join(local_path, f"{component}_world_size_{self.world_size}_rank_{self.rank}.pt")
+                if not os.path.isfile(filename):
+                    raise RuntimeError("Strict checkpoint verification requires matching per-rank shards: " + filename)
+            verification = {}
 
         # check if the checkpoint_load_contents is valid
         if self.should_load_model:
@@ -248,9 +353,12 @@ class FSDPCheckpointManager(BaseCheckpointManager):
                 if os.path.exists(remote_model_path):
                     local_model_path = copy_to_local(remote_model_path)
                     model_state_dict = torch.load(local_model_path, weights_only=False)
+                    expected_model = checkpoint_state_signature(model_state_dict) if verification is not None else None
                     self.model.load_state_dict(model_state_dict)
                     log_with_rank(f"Loaded model from {remote_model_path}", rank=self.rank, logger=logger)
                 elif os.path.exists(dynamic_full_model_path):
+                    if verification is not None:
+                        raise RuntimeError("Strict checkpoint verification cannot use a full-model fallback")
                     full_state_dict = torch.load(
                         copy_to_local(dynamic_full_model_path), map_location="cpu", weights_only=False
                     )
@@ -276,14 +384,20 @@ class FSDPCheckpointManager(BaseCheckpointManager):
                 else:
                     local_model_path = copy_to_local(remote_model_path)
                     model_state_dict = torch.load(local_model_path, weights_only=False)
+                    expected_model = checkpoint_state_signature(model_state_dict) if verification is not None else None
                     self.model.load_state_dict(model_state_dict)
                     log_with_rank(f"Loaded model from {remote_model_path}", rank=self.rank, logger=logger)
+                if verification is not None:
+                    verification["model"] = verify_checkpoint_state(expected_model, self.model.state_dict(), "model")
 
             if self.should_load_optimizer:
                 remote_optim_path = os.path.join(local_path, f"optim_world_size_{self.world_size}_rank_{self.rank}.pt")
                 if os.path.exists(remote_optim_path):
                     local_optim_path = copy_to_local(remote_optim_path)
                     optimizer_state_dict = torch.load(local_optim_path, weights_only=False)
+                    expected_optimizer = (
+                        checkpoint_state_signature(optimizer_state_dict) if verification is not None else None
+                    )
                     self.optimizer.load_state_dict(optimizer_state_dict)
                     log_with_rank(f"Loaded optimizer from {remote_optim_path}", rank=self.rank, logger=logger)
                 elif loaded_model_from_dynamic_full:
@@ -305,10 +419,38 @@ class FSDPCheckpointManager(BaseCheckpointManager):
                 else:
                     local_optim_path = copy_to_local(remote_optim_path)
                     optimizer_state_dict = torch.load(local_optim_path, weights_only=False)
+                    expected_optimizer = (
+                        checkpoint_state_signature(optimizer_state_dict) if verification is not None else None
+                    )
                     self.optimizer.load_state_dict(optimizer_state_dict)
                     log_with_rank(f"Loaded optimizer from {remote_optim_path}", rank=self.rank, logger=logger)
+                if verification is not None:
+                    verification["optimizer"] = verify_checkpoint_state(
+                        expected_optimizer, self.optimizer.state_dict(), "optimizer"
+                    )
 
-        local_extra_state_path = self._load_extra_state(local_path)
+        local_extra_state_path = (
+            self._load_extra_state(local_path, verification=verification)
+            if verification is not None
+            else self._load_extra_state(local_path)
+        )
+        if verification is not None:
+            from verl.utils.unified_trace import case_binding_from_environment
+
+            os.makedirs(verification_directory, exist_ok=True)
+            checkpoint_id = hashlib.sha256(os.path.abspath(local_path).encode()).hexdigest()
+            record_path = os.path.join(verification_directory, f"checkpoint-load-{checkpoint_id}-{self.rank}.json")
+            record = {
+                "checkpoint": os.path.abspath(local_path),
+                "rank": self.rank,
+                "world_size": self.world_size,
+                "status": "verified",
+                "components": verification,
+                "case_binding": case_binding_from_environment(),
+            }
+            with open(record_path, "x", encoding="utf-8") as stream:
+                json.dump(record, stream, sort_keys=True, allow_nan=False)
+                stream.write("\n")
 
         if self.rank == 0 and del_local_after_load:
             try:

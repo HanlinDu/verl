@@ -720,7 +720,15 @@ class CheckpointEngineManager:
         backend = self.backend
         naive = backend == "naive"
         status = "ok"
-        trace.mark("sync_outer_begin", sync_id=sync_id, step=step, backend=backend, naive=naive)
+        trace.mark(
+            "sync_outer_begin",
+            sync_id=sync_id,
+            step=step,
+            backend=backend,
+            naive=naive,
+            weight_version=weight_version,
+            trainer_step=trainer_step,
+        )
         try:
             await self._update_weights_impl(
                 global_steps,
@@ -759,7 +767,7 @@ class CheckpointEngineManager:
                 raise RuntimeError("Checkpoint group manager is closed")
             self._sync_sequence += 1
             self._sync_context = {
-                "sync_id": uuid.uuid4().hex,
+                "sync_id": sync_id or uuid.uuid4().hex,
                 "sync_sequence": self._sync_sequence,
                 "weight_version": weight_version,
                 "trainer_step": trainer_step,
@@ -769,18 +777,18 @@ class CheckpointEngineManager:
                 ),
             }
             try:
-                return await self._update_managed_weights(global_steps)
+                return await self._update_managed_weights(global_steps, trace=trace, sync_id=sync_id, step=step)
             except BaseException as exc:
                 try:
                     record_sync_event(self._sync_context, "sync_failure", error=repr(exc))
-                except Exception as recording_error:
+                except BaseException as recording_error:
                     if hasattr(exc, "add_note"):
                         exc.add_note(f"Checkpoint failure recording also failed: {recording_error!r}")
                     else:
                         logging.exception("Checkpoint failure recording also failed")
                 try:
                     await self.close(reason="sync_failure")
-                except Exception as cleanup_error:
+                except BaseException as cleanup_error:
                     if hasattr(exc, "add_note"):
                         exc.add_note(f"Checkpoint cleanup also failed: {cleanup_error!r}")
                     else:
@@ -839,26 +847,41 @@ class CheckpointEngineManager:
         # 8. resume all unfinished requests for partial rollout
         await self.resume_generation_replicas()
 
-    async def _update_managed_weights(self, global_steps):
+    async def _update_managed_weights(self, global_steps, *, trace=None, sync_id=None, step=None):
         # Same ordering, calls, and old labels as the disabled path. Failures never resume generation.
+        def mark(name, **fields):
+            if trace is not None:
+                trace.mark(name, sync_id=sync_id, step=step, **fields)
+
         await self.abort_replicas()
         rollout = self.rollout_wg
         if rollout is None:
             workers = [worker for replica in self.replicas for worker in replica.workers]
             rollout = RayWorkerGroup(worker_handles=workers, ray_cls_with_init=RayClassWithInitArgs(cls=_worker_cls))
             self.rollout_wg = rollout
+        policy = self._rebuild_group_policy()
+        mark("kv_cache_release_resume_begin", operation="release", rebuild_group_policy=policy)
         await self.release_kv_cache_replicas()
+        mark("kv_cache_release_resume_end", operation="release", rebuild_group_policy=policy)
+        mark("prepare_group_begin", rebuild_group_policy=policy)
         self.build_process_group(rollout)
+        mark("prepare_group_end", rebuild_group_policy=policy)
+        mark("transfer_begin")
         ray.get(
             self.actor_wg.update_weights(global_steps=global_steps, mode=self.backend)
             + rollout.update_weights(global_steps=global_steps, mode="receive")
         )
+        mark("transfer_end")
+        mark("teardown_group_begin", rebuild_group_policy=policy)
         ray.get(
             self.actor_wg.execute_checkpoint_engine(["finalize"] * self.actor_wg.world_size)
             + rollout.execute_checkpoint_engine(["finalize"] * rollout.world_size)
         )
+        mark("teardown_group_end", rebuild_group_policy=policy)
         # Success is published only after kv-cache and generation state are restored as well.
+        mark("kv_cache_release_resume_begin", operation="resume", rebuild_group_policy=policy)
         await self.resume_kv_cache_replicas()
+        mark("kv_cache_release_resume_end", operation="resume", rebuild_group_policy=policy)
         await self.resume_generation_replicas()
         record_sync_event(self._sync_context, "sync_success")
 

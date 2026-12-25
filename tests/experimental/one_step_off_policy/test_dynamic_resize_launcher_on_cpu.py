@@ -18,11 +18,13 @@ A stand-in ``python3`` at the front of ``PATH`` records every command the launch
 in which environment it starts it.
 """
 
+import importlib.util
 import json
 import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -30,14 +32,18 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 LAUNCHER = REPO_ROOT / "verl/experimental/one_step_off_policy/shell/run_dynamic_resize.sh"
 
 STAND_IN_PYTHON3 = f"""#!{sys.executable}
-import json, os, sys
+import json, os, shlex, sys
 
 if sys.argv[1:] == ["-"]:  # the data conversion script on stdin: hand the launcher its two paths back
-    print("TRAIN_FILE=train.parquet")
-    print("VAL_FILE=val.parquet")
+    if os.environ.get("CONVERT_EXIT"):
+        sys.exit(int(os.environ["CONVERT_EXIT"]))
+    print("TRAIN_FILE=" + shlex.quote(os.path.join(os.environ["DYN_RESIZE_DATA_DIR"], "train.verl.parquet")))
+    print("VAL_FILE=" + shlex.quote(os.path.join(os.environ["DYN_RESIZE_DATA_DIR"], "val.verl.parquet")))
     sys.exit(0)
 with open(os.environ["RECORD"], "a") as record:
     record.write(json.dumps({{"argv": sys.argv[1:], "env": dict(os.environ), "cwd": os.getcwd()}}) + "\\n")
+if len(sys.argv) > 2 and sys.argv[2] == "freeze-inputs":
+    sys.exit(int(os.environ.get("INPUT_CAPTURE_EXIT", "0")))
 """
 
 
@@ -85,6 +91,41 @@ def test_plain_version_only_starts_training(launch):
     assert "VERL_LOGGING_LEVEL" not in training["env"]
 
 
+def test_acceptance_input_capture_uses_prepared_files_before_training(launch):
+    output = "/evidence/with spaces/inputs-before.json"
+    code, commands = launch(DRV1_INPUT_MANIFEST=output)
+    assert code == 0
+    capture, training = commands
+    assert capture["argv"][:2] == [str(REPO_ROOT / "scripts/drv1/verify.py"), "freeze-inputs"]
+    options = dict(zip(capture["argv"][2::2], capture["argv"][3::2], strict=True))
+    assert options["--model"] == "/models/some-lm"
+    assert options["--output"] == output
+    assert "data.train_files=" + options["--train-file"] in training["argv"]
+    assert "data.val_files=" + options["--val-file"] in training["argv"]
+    assert options["--train-file"].endswith("/data/train.verl.parquet")
+    assert _is_training(training)
+
+
+def test_input_evidence_failure_stops_before_gpu_training(launch):
+    code, commands = launch(DRV1_INPUT_MANIFEST="/evidence/inputs-before.json", INPUT_CAPTURE_EXIT="17")
+    assert code == 17
+    assert len(commands) == 1
+    assert commands[0]["argv"][1] == "freeze-inputs"
+    assert not any(_is_training(command) for command in commands)
+
+
+def test_data_preparation_failure_is_not_swallowed_by_eval(launch):
+    code, commands = launch(DRV1_INPUT_MANIFEST="/evidence/inputs-before.json", CONVERT_EXIT="23")
+    assert code == 23
+    assert commands == []
+
+
+def test_empty_input_capture_setting_preserves_the_plain_launcher(launch):
+    code, commands = launch(DRV1_INPUT_MANIFEST="")
+    assert code == 0 and len(commands) == 1
+    assert _is_training(commands[0])
+
+
 def test_verification_version_starts_the_same_training_with_every_resize_log(launch):
     _, (plain,) = launch("trainer.total_training_steps=3")
     code, commands = launch("trainer.total_training_steps=3", VERL_RESIZE_VERIFY="1")
@@ -113,3 +154,65 @@ def test_verification_version_keeps_a_logging_level_the_caller_chose(launch):
 
     assert code == 0
     assert [command["env"]["VERL_LOGGING_LEVEL"] for command in commands] == ["INFO"]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "disabled",
+        "fixed-layout",
+        "resize",
+        "startup-fused",
+        "worker-reuse",
+        "retained-batch",
+        "group-reuse",
+        "combined",
+        "startup-group-reuse",
+        "critic-gae",
+    ],
+)
+def test_portable_recipe_composes_against_actual_hydra_configuration(case):
+    from hydra import compose, initialize_config_dir
+    from omegaconf import OmegaConf
+
+    source = REPO_ROOT / "scripts/drv1/verify.py"
+    spec = importlib.util.spec_from_file_location("drv1_recipe_validation", source)
+    verify = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(verify)
+    args = SimpleNamespace(
+        case=case,
+        model="/models/test",
+        train_file="/data/train.parquet",
+        val_file="/data/test.parquet",
+        run_directory="/evidence/new-run",
+        steps=6,
+        samples=4,
+        batch_size=24,
+        mini_batch_size=12,
+        response_length=512,
+        record_weight_sync=None,
+    )
+    plan = verify.diagnostic_recipe(args)
+    env = plan["environment"]
+    overrides = [
+        f"trainer.n_gpus_per_node={8 - int(env['N_GPUS_ROLLOUT'])}",
+        f"rollout.n_gpus_per_node={env['N_GPUS_ROLLOUT']}",
+        f"+trainer.dynamic_resize.hard_switch.enable={env['HARD_SWITCH_ENABLE']}",
+        f"actor_rollout_ref.model.path={env['MODEL_PATH']}",
+        f"data.train_files={env['TRAIN_FILE']}",
+        f"data.val_files={env['VAL_FILE']}",
+        f"trainer.total_training_steps={env['TOTAL_TRAINING_STEPS']}",
+        *plan["argv"][2:],
+    ]
+    config_directory = REPO_ROOT / "verl/experimental/one_step_off_policy/config"
+    with initialize_config_dir(config_dir=str(config_directory), version_base=None):
+        config = compose(config_name="one_step_off_ppo_trainer_dynamic_resize", overrides=overrides)
+    for feature, path in verify.FEATURE_PATHS.items():
+        assert OmegaConf.select(config, path) is plan["features"][feature]
+    assert config.actor_rollout_ref.model.path == args.model
+    assert config.trainer.unified_trace.enable is True
+    assert config.actor_rollout_ref.rollout.checkpoint_engine.record_weight_sync is (case != "disabled")
+    if case in {"startup-fused", "startup-group-reuse", "combined"}:
+        assert (config.trainer.n_gpus_per_node, config.rollout.n_gpus_per_node) == (2, 6)
+    else:
+        assert (config.trainer.n_gpus_per_node, config.rollout.n_gpus_per_node) == (4, 4)

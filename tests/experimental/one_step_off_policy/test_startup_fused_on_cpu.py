@@ -51,7 +51,9 @@ Run with: python3 -m pytest tests/experimental/one_step_off_policy/test_startup_
 import ast
 import asyncio
 import itertools
+import json
 import os
+import runpy
 import shutil
 import time
 from contextlib import nullcontext
@@ -70,6 +72,7 @@ METHODS = (
     "fit_step",
     "_fit_generate",
     "_finish_rollout_batch",
+    "_track_consumed_dataloader",
 )
 CHECKPOINT_METHODS = (
     "_dynamic_resize_checkpoint_step_folder",
@@ -86,6 +89,10 @@ TRAIN_STEPS = 6
 SCHEDULE = {2: [6, 2], 4: [2, 6]}
 FUSED_FLAG = "VERL_STARTUP_FUSED_FIRST_BATCH"
 _UUID_COUNTER = itertools.count(1)
+
+
+def _trace_helpers():
+    return runpy.run_path(str(SOURCE.parent / "trace_utils.py"))
 
 
 class _Tensor:
@@ -225,6 +232,7 @@ def _load_methods():
         "compute_response_mask": lambda batch: _Tensor([[1] for _ in range(len(batch))]),
         "dynamic_resize_shared_pool_enabled": lambda config: bool(getattr(config, "dynamic_resize_shared_pool", False)),
         "marked_timer": lambda *_args, **_kwargs: nullcontext(),
+        "resize_trace_span": _trace_helpers()["resize_trace_span"],
         "np": SimpleNamespace(array=lambda values, dtype=None: list(values)),
         "OmegaConf": SimpleNamespace(select=_select, to_container=lambda config, resolve=False: config),
         "torch": SimpleNamespace(sum=lambda tensor, dim=-1: tensor.sum(dim)),
@@ -247,6 +255,8 @@ def _config():
         data=SimpleNamespace(train_batch_size=BATCH_SIZE),
         actor_rollout_ref=SimpleNamespace(rollout=SimpleNamespace(n=SAMPLES, temperature=1.0)),
         trainer=SimpleNamespace(
+            critic_warmup=0,
+            dynamic_resize={"enable": True, "shared_pool": {"enable": True}, "hard_switch": {"enable": True}},
             balance_batch=True,
             project_name="cpu-regression",
             experiment_name="fused-startup",
@@ -437,6 +447,8 @@ def _checkpoint_trainer(
     trainer = SimpleNamespace(
         config=config,
         global_steps=1,
+        _trace_actor_version=0,
+        _resize_trace_config=SimpleNamespace(enabled=False),
         use_critic=use_critic,
         hybrid_engine=True,
         timing_raw={},
@@ -482,7 +494,7 @@ def _checkpoint_trainer(
         if fail_at == "destroy_runtime":
             raise RuntimeError("injected destroy_runtime failure")
 
-    async def update_weights(step):
+    async def update_weights(step, **kwargs):
         record("update_weights", step)
         if fail_at == "update_weights":
             raise RuntimeError("injected update_weights failure")
@@ -492,10 +504,6 @@ def _checkpoint_trainer(
         if fail_at == "rebuild_runtime":
             raise RuntimeError("injected rebuild_runtime failure")
 
-        trainer._active_dynamic_resize_topology = {
-            "actor_size": kwargs["actor_size"],
-            "rollout_size": kwargs["rollout_size"],
-        }
         return {}
 
     trainer._latest_gpu_direct_resize_metrics = {}
@@ -529,6 +537,7 @@ def test_both_modes_align_and_first_batch_is_consumed_once():
         namespace = _load_methods()
         trainer, observed, error = _run(namespace, fused=fused)
         assert error is None
+        assert trainer._track_consumed_dataloader() is False
         assert len(observed.generated) == len(observed.trained) == TRAIN_STEPS
 
         assert [index for index, *_ in observed.generated] == list(range(1, TRAIN_STEPS + 1))
@@ -743,6 +752,108 @@ def test_resumed_fused_run_is_rejected_before_generation(namespace=None):
     assert str(error) == "startup-fused first batch requires a fresh training run"
     assert observed.generated == []
     assert observed.trained == []
+
+
+@pytest.mark.parametrize("error_type", [RuntimeError, KeyboardInterrupt, SystemExit])
+def test_diagnostic_span_preserves_original_exception(tmp_path, error_type):
+    helpers = _trace_helpers()
+    destination = tmp_path / "diagnostic.jsonl"
+    config = helpers["ResizeTraceConfig"](enabled=True, path=str(destination))
+    original = error_type("original business failure")
+    with pytest.raises(error_type) as caught:
+        with helpers["resize_trace_span"](config, "resize_hard_switch", step=2):
+            raise original
+    assert caught.value is original
+    record = json.loads(destination.read_text())
+    assert record["status"] == "error"
+    assert record["error_message"] == str(original)
+    assert record["error_type"] == error_type.__name__
+
+
+@pytest.mark.parametrize("business_failure", [False, True])
+def test_diagnostic_write_failure_cannot_change_business_result(tmp_path, caplog, business_failure):
+    helpers = _trace_helpers()
+    parent = tmp_path / "blocked"
+    parent.write_text("not a directory")
+    config = helpers["ResizeTraceConfig"](enabled=True, path=str(parent / "trace.jsonl"))
+    original = RuntimeError("training failed")
+
+    def operation():
+        with helpers["resize_trace_span"](config, "resize_hard_switch"):
+            if business_failure:
+                raise original
+        return "completed"
+
+    if business_failure:
+        with pytest.raises(RuntimeError) as caught:
+            operation()
+        assert caught.value is original
+    else:
+        assert operation() == "completed"
+    assert "failed to write trace record" in caplog.text
+
+
+def test_diagnostic_error_text_is_bounded_and_safe(tmp_path):
+    helpers = _trace_helpers()
+    destination = tmp_path / "trace.jsonl"
+    config = helpers["ResizeTraceConfig"](enabled=True, path=str(destination))
+
+    class UnprintableError(Exception):
+        def __str__(self):
+            raise RuntimeError("cannot format")
+
+    for original in [RuntimeError("x" * 3000), UnprintableError()]:
+        with pytest.raises(type(original)) as caught:
+            with helpers["resize_trace_span"](config, "resize_hard_switch"):
+                raise original
+        assert caught.value is original
+    records = [json.loads(line) for line in destination.read_text().splitlines()]
+    assert records[0]["error_message"].endswith("[truncated 1000 chars]")
+    assert records[1]["error_message"] == "<unprintable UnprintableError>"
+
+
+def test_cleanup_failure_keeps_switch_error_and_records_both(tmp_path):
+    helpers = _trace_helpers()
+    trainer, _calls, _checkpoints = _checkpoint_trainer(
+        _load_methods(), tmp_path, pending=True, fail_at="rebuild_runtime"
+    )
+    destination = tmp_path / "trace.jsonl"
+    trainer._resize_trace_config = helpers["ResizeTraceConfig"](enabled=True, path=str(destination))
+
+    def cleanup(_folder):
+        raise OSError("cleanup failed")
+
+    trainer._remove_dynamic_resize_transient_checkpoint = cleanup
+    with pytest.raises(RuntimeError, match="injected rebuild_runtime failure") as caught:
+        asyncio.run(
+            trainer._apply_dynamic_resize_hard_switch(item=_hard_switch_request(), required_action="expand_train")
+        )
+    assert any("cleanup failed" in note.lower() for note in caught.value.__notes__)
+    records = [json.loads(line) for line in destination.read_text().splitlines()]
+    errors = {record["event"]: record for record in records if record["status"] == "error"}
+    assert errors["resize_hard_switch_cleanup"]["error_message"] == "cleanup failed"
+    assert errors["resize_hard_switch"]["error_message"] == "injected rebuild_runtime failure"
+    assert trainer._active_dynamic_resize_topology == {"actor_size": 2, "rollout_size": 6}
+
+
+@pytest.mark.parametrize("fail_at", ["destroy_runtime", "rebuild_runtime", "update_weights"])
+def test_gpu_direct_failure_never_commits_layout_or_falls_back(tmp_path, fail_at):
+    helpers = _trace_helpers()
+    trainer, calls, checkpoints = _checkpoint_trainer(
+        _load_methods(), tmp_path, pending=False, gpu_direct=True, fail_at=fail_at
+    )
+    destination = tmp_path / "trace.jsonl"
+    trainer._resize_trace_config = helpers["ResizeTraceConfig"](enabled=True, path=str(destination))
+    with pytest.raises(RuntimeError, match=f"injected {fail_at} failure"):
+        asyncio.run(
+            trainer._apply_dynamic_resize_hard_switch(item=_hard_switch_request(), required_action="expand_train")
+        )
+    assert checkpoints == []
+    assert not any("save" in call[0] or "load" in call[0] or "handoff" in call[0] for call in calls)
+    assert trainer._active_dynamic_resize_topology == {"actor_size": 2, "rollout_size": 6}
+    records = [json.loads(line) for line in destination.read_text().splitlines()]
+    assert records[-1]["event"] == "resize_hard_switch"
+    assert records[-1]["status"] == "error"
 
 
 @pytest.mark.parametrize("fault", ["restore_failed", "wrong_topology"])

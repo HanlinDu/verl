@@ -19,6 +19,8 @@ This trainer supports model-agonistic model initialization with huggingface
 """
 
 import asyncio
+import copy
+import hashlib
 import json
 import logging
 import os
@@ -61,7 +63,11 @@ from verl.experimental.one_step_off_policy.staging_backend import (
     write_host_staging_manifest,
     write_paged_state_manifest,
 )
-from verl.experimental.one_step_off_policy.trace_utils import append_resize_trace, build_resize_trace_config
+from verl.experimental.one_step_off_policy.trace_utils import (
+    append_resize_trace,
+    build_resize_trace_config,
+    resize_trace_span,
+)
 from verl.experimental.separation.ray_trainer import SeparateRayPPOTrainer
 from verl.experimental.separation.utils import dynamic_resize_shared_pool_enabled
 from verl.single_controller.ray import RayClassWithInitArgs, RayWorkerGroup
@@ -146,6 +152,11 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
         self.processor = processor
         self.config = config
 
+        if os.environ.get("VERL_STARTUP_FUSED_FIRST_BATCH") == "1" and not all(
+            OmegaConf.select(config, f"trainer.dynamic_resize.{key}", default=False)
+            for key in ("enable", "shared_pool.enable", "hard_switch.enable")
+        ):
+            raise ValueError("startup-fused first batch requires dynamic resize, shared_pool and hard_switch enabled")
         self.hybrid_engine = config.actor_rollout_ref.hybrid_engine
         if self.hybrid_engine and not OmegaConf.select(config, "trainer.dynamic_resize.enable", default=False):
             raise ValueError("one-step-off hybrid workers require trainer.dynamic_resize.enable=true")
@@ -1028,6 +1039,7 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
         self_copy = sum(int(result.get("self_copy_bytes", 0)) for result in members)
         seconds = max(float(result.get("transfer_seconds", 0.0)) for result in members)
         verified = min(int(result.get("verified", 0)) for result in members)
+        verified_scalars = min(int(result.get("verified_scalar_count", 0)) for result in members)
         logger.info(
             "[one-step-off][resize] actor runtime moved %s -> %s ranks on GPU: tensors=%s optimizer_tensors=%s "
             "net_recv_bytes=%s self_copy_bytes=%s seconds=%.2f verified=%s verified_scalars=%s",
@@ -1039,13 +1051,27 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
             self_copy,
             seconds,
             verified,
-            min(int(result.get("verified_scalar_count", 0)) for result in members),
+            verified_scalars,
         )
         for result in results:
             logger.debug("[one-step-off][resize] actor rank %s: %s", result.get("rank"), result)
+        trace = getattr(self, "_trace", None)
+        if trace is not None:
+            trace.mark(
+                "resize_state_check",
+                step=self.global_steps,
+                role="actor",
+                old_ranks=old_ranks,
+                new_ranks=actor_ranks,
+                verified=verified,
+                verified_scalar_count=verified_scalars,
+                tensor_count=next(iter(tensor_counts)),
+                optimizer_tensor_count=max(int(result.get("optimizer_tensor_count", 0)) for result in members),
+            )
         return {
             "resize/gpu_direct_status": "moved",
             "resize/gpu_direct_verified": float(verified),
+            "resize/gpu_direct_verified_scalar_count": float(verified_scalars),
             "resize/gpu_direct_tensor_count": float(next(iter(tensor_counts))),
             "resize/gpu_direct_optimizer_tensor_count": float(
                 max(int(result.get("optimizer_tensor_count", 0)) for result in members)
@@ -1065,8 +1091,12 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
         members = [result for result in results if result.get("status") == "member"]
         if len(members) != len(critic_ranks):
             raise RuntimeError(f"GPU-direct critic resize produced {len(members)} ranks, expected {len(critic_ranks)}")
+        tensor_counts = {int(result.get("tensor_count", 0)) for result in members}
+        if len(tensor_counts) != 1:
+            raise RuntimeError(f"GPU-direct critic resize returned inconsistent tensor counts: {tensor_counts}")
         seconds = max(float(result.get("transfer_seconds", 0.0)) for result in members)
         verified = min(int(result.get("verified", 0)) for result in members)
+        verified_scalars = min(int(result.get("verified_scalar_count", 0)) for result in members)
         logger.info(
             "[one-step-off][resize] critic runtime moved %s -> %s ranks on GPU: tensors=%s net_recv_bytes=%s "
             "seconds=%.2f verified=%s verified_scalars=%s",
@@ -1076,14 +1106,28 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
             sum(int(result.get("net_recv_bytes", 0)) for result in members),
             seconds,
             verified,
-            min(int(result.get("verified_scalar_count", 0)) for result in members),
+            verified_scalars,
         )
         for result in results:
             logger.debug("[one-step-off][resize] critic rank %s: %s", result.get("rank"), result)
+        trace = getattr(self, "_trace", None)
+        if trace is not None:
+            trace.mark(
+                "resize_state_check",
+                step=self.global_steps,
+                role="critic",
+                old_ranks=old_ranks,
+                new_ranks=critic_ranks,
+                verified=verified,
+                verified_scalar_count=verified_scalars,
+                tensor_count=next(iter(tensor_counts)),
+                optimizer_tensor_count=max(int(result.get("optimizer_tensor_count", 0)) for result in members),
+            )
         return {
             "resize/gpu_direct_critic_net_recv_bytes": float(sum(int(r.get("net_recv_bytes", 0)) for r in members)),
             "resize/gpu_direct_critic_transfer_seconds": seconds,
             "resize/gpu_direct_critic_verified": float(verified),
+            "resize/gpu_direct_critic_verified_scalar_count": float(verified_scalars),
         }
 
     def _split_dynamic_resize_resource_pools(self, *, actor_size: int, rollout_size: int) -> None:
@@ -1385,17 +1429,33 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
         # GPU-direct moves live state inside the rebuild, so it never needs a scratch checkpoint.
         transient = first_batch_pending and not gpu_direct
         transient_folder = self._dynamic_resize_transient_checkpoint_folder() if transient else None
-        try:
-            return await self._apply_dynamic_resize_hard_switch_impl(
-                item=item,
-                required_action=required_action,
-                before_update=before_update,
-                checkpoint_step_folder=transient_folder,
-                transient=transient,
-            )
-        finally:
-            if transient_folder is not None:
-                self._remove_dynamic_resize_transient_checkpoint(transient_folder)
+        with resize_trace_span(self._resize_trace_config, "resize_hard_switch", step=self.global_steps):
+            try:
+                result = await self._apply_dynamic_resize_hard_switch_impl(
+                    item=item,
+                    required_action=required_action,
+                    before_update=before_update,
+                    checkpoint_step_folder=transient_folder,
+                    transient=transient,
+                )
+            except BaseException as error:
+                if transient_folder is not None:
+                    try:
+                        with resize_trace_span(
+                            self._resize_trace_config, "resize_hard_switch_cleanup", step=self.global_steps
+                        ):
+                            self._remove_dynamic_resize_transient_checkpoint(transient_folder)
+                    except BaseException as cleanup_error:
+                        if hasattr(error, "add_note"):
+                            error.add_note(f"Transient checkpoint cleanup failed: {type(cleanup_error).__name__}")
+                raise
+            else:
+                if transient_folder is not None:
+                    with resize_trace_span(
+                        self._resize_trace_config, "resize_hard_switch_cleanup", step=self.global_steps
+                    ):
+                        self._remove_dynamic_resize_transient_checkpoint(transient_folder)
+                return result
 
     async def _apply_dynamic_resize_hard_switch_impl(
         self,
@@ -1444,7 +1504,10 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
             if transient and checkpoint_step_folder is None:
                 raise RuntimeError("transient resize checkpoint requires an isolated checkpoint folder")
             checkpoint_step_folder = checkpoint_step_folder or self._dynamic_resize_checkpoint_step_folder()
-            with marked_timer("dynamic_resize_save_checkpoint", self.timing_raw, color="green"):
+            with (
+                marked_timer("dynamic_resize_save_checkpoint", self.timing_raw, color="green"),
+                resize_trace_span(self._resize_trace_config, "resize_hard_switch_handoff_save", step=self.global_steps),
+            ):
                 if transient:
                     self._save_dynamic_resize_transient_checkpoint(checkpoint_step_folder)
                 else:
@@ -1453,23 +1516,26 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
                 optimizer_stage_metrics = self._stage_dynamic_resize_optimizer_handoff(checkpoint_step_folder)
                 metrics.update(optimizer_stage_metrics)
 
-        await self._destroy_dynamic_resize_runtime(actor_target=actor_target)
+        with resize_trace_span(self._resize_trace_config, "resize_hard_switch_destroy", step=self.global_steps):
+            await self._destroy_dynamic_resize_runtime(actor_target=actor_target)
 
         with marked_timer("dynamic_resize_rebuild_runtime", self.timing_raw, color="green"):
             self._latest_gpu_direct_resize_metrics = {}
-            if self.hybrid_engine:
-                await self._rebuild_hybrid_dynamic_resize_runtime(
-                    actor_size=actor_target,
-                    rollout_size=rollout_target,
-                )
-            else:
-                self._rebuild_dynamic_resize_runtime(actor_size=actor_target, rollout_size=rollout_target)
+            with resize_trace_span(self._resize_trace_config, "resize_hard_switch_rebuild", step=self.global_steps):
+                if self.hybrid_engine:
+                    await self._rebuild_hybrid_dynamic_resize_runtime(
+                        actor_size=actor_target,
+                        rollout_size=rollout_target,
+                    )
+                else:
+                    self._rebuild_dynamic_resize_runtime(actor_size=actor_target, rollout_size=rollout_target)
 
             if gpu_direct:
                 metrics.update(self._latest_gpu_direct_resize_metrics)
             else:
-                self._load_dynamic_resize_checkpoint(checkpoint_step_folder)
-                metrics.update(self._complete_dynamic_resize_handoff_session(checkpoint_step_folder))
+                with resize_trace_span(self._resize_trace_config, "resize_hard_switch_restore", step=self.global_steps):
+                    self._load_dynamic_resize_checkpoint(checkpoint_step_folder)
+                    metrics.update(self._complete_dynamic_resize_handoff_session(checkpoint_step_folder))
                 metrics.update(
                     {
                         key: value
@@ -1480,7 +1546,10 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
                 if optimizer_stage_metrics.get("resize/handoff_error") and not metrics.get("resize/handoff_error"):
                     metrics["resize/handoff_error"] = optimizer_stage_metrics["resize/handoff_error"]
 
-        with marked_timer("dynamic_resize_update_weights", self.timing_raw, color="green"):
+        with (
+            marked_timer("dynamic_resize_update_weights", self.timing_raw, color="green"),
+            resize_trace_span(self._resize_trace_config, "resize_hard_switch_update_weights", step=self.global_steps),
+        ):
             version = self.global_steps
             if before_update:
                 previous = self.global_steps - 1
@@ -1492,7 +1561,11 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
                     trainer_step=self.global_steps,
                 )
             else:
-                await self.checkpoint_manager.update_weights(version)
+                await self.checkpoint_manager.update_weights(
+                    version,
+                    weight_version=self._trace_actor_version,
+                    trainer_step=self.global_steps,
+                )
         # The switch re-synced the live actor weights onto the rebuilt rollout;
         # record it so a following deferred submit reports the actual version.
         if getattr(self, "_trace", None) is not None:
@@ -1546,7 +1619,8 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
                 continue
             schedule_seen = True
 
-            gate_pass, required_action, gate_metrics = self._gate_dynamic_resize_schedule_item(item)
+            with resize_trace_span(self._resize_trace_config, "resize_schedule_gate", step=self.global_steps):
+                gate_pass, required_action, gate_metrics = self._gate_dynamic_resize_schedule_item(item)
             metrics.update(gate_metrics)
             if not gate_pass:
                 _trace = getattr(self, "_trace", None)
@@ -1860,10 +1934,166 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
         """
         Create a continuous data iterator across epoch
         """
-        for epoch in range(self.config.trainer.total_epochs):
+        start_epoch = getattr(self, "_resume_data_epoch", 0)
+        for epoch in range(start_epoch, self.config.trainer.total_epochs):
             iterator = iter(self.train_dataloader)
             for batch_dict in iterator:
                 yield epoch, batch_dict
+
+    def _track_consumed_dataloader(self):
+        """Avoid loader snapshots when checkpointing is off or the legacy default path is used."""
+        return getattr(self, "_consumed_checkpoint_format", False) or (
+            int(self.config.trainer.get("save_freq", -1)) > 0 and getattr(self, "_dynamic_resize_enabled", False)
+        )
+
+    @staticmethod
+    def _checkpoint_input_digest(batch):
+        """Identify the actual prompt tensors without logging token IDs or synchronizing a GPU."""
+        checksum = hashlib.sha256()
+        for name in ("input_ids", "attention_mask", "position_ids"):
+            if name not in batch.batch:
+                if name == "input_ids":
+                    raise RuntimeError("Checkpoint input lineage requires actual input_ids")
+                continue
+            tensor = batch.batch[name]
+            if not isinstance(tensor, torch.Tensor) or tensor.device.type != "cpu" or tensor.layout != torch.strided:
+                raise RuntimeError("Checkpoint input lineage requires ordinary CPU prompt tensors")
+            tensor = tensor.detach().contiguous()
+            header = json.dumps({"name": name, "dtype": str(tensor.dtype), "shape": list(tensor.shape)}, sort_keys=True)
+            encoded = header.encode()
+            checksum.update(len(encoded).to_bytes(8, "big"))
+            checksum.update(encoded)
+            checksum.update(tensor.view(torch.uint8).numpy().tobytes())
+        return checksum.hexdigest()
+
+    @staticmethod
+    def _dataloader_checkpoint_digest(filename):
+        checksum = hashlib.sha256()
+        with open(filename, "rb") as stream:
+            while chunk := stream.read(1024 * 1024):
+                checksum.update(chunk)
+        return checksum.hexdigest()
+
+    def _save_dataloader_checkpoint(self, checkpoint_folder):
+        """Save consumed input, not a loader already advanced by the next rollout task."""
+        if not self._track_consumed_dataloader():
+            return super()._save_dataloader_checkpoint(checkpoint_folder)
+        snapshot = getattr(self, "_consumed_dataloader_checkpoint", None)
+        if (
+            snapshot is None
+            or snapshot["global_step"] != self.global_steps
+            or type(snapshot.get("epoch")) is not int
+            or not 0 <= snapshot["epoch"] < self.config.trainer.total_epochs
+            or not isinstance(snapshot.get("state"), dict)
+            or not isinstance(snapshot.get("input_sha256"), str)
+            or len(snapshot["input_sha256"]) != 64
+            or any(character not in "0123456789abcdef" for character in snapshot["input_sha256"])
+        ):
+            raise RuntimeError("No consumed dataloader boundary exists for this checkpoint step")
+        actor_updates = getattr(self, "_trace_actor_version", None)
+        if type(actor_updates) is not int or not 0 <= actor_updates <= self.global_steps:
+            raise RuntimeError("Checkpoint is missing the actual completed actor update count")
+        data_path = os.path.join(checkpoint_folder, "data.pt")
+        torch.save(snapshot["state"], data_path)
+        data_hash = self._dataloader_checkpoint_digest(data_path)
+        metadata = {
+            "schema": 1,
+            "boundary": "after_consumed_batch",
+            "global_step": self.global_steps,
+            "epoch": snapshot["epoch"],
+            "steps_per_epoch": len(self.train_dataloader),
+            "batch_size": getattr(self.train_dataloader, "batch_size", None),
+            "num_workers": getattr(self.train_dataloader, "num_workers", 0),
+            "actor_updates_completed": actor_updates,
+            "critic_warmup": int(self.config.trainer.get("critic_warmup", 0) or 0),
+            "data_sha256": data_hash,
+            "last_input_sha256": snapshot["input_sha256"],
+            "pending_rollout": "regenerate_after_resume",
+            "case_binding": getattr(getattr(self, "_trace", None), "context", {}).get("case_binding"),
+        }
+        with open(os.path.join(checkpoint_folder, "drv1-dataloader.json"), "w", encoding="utf-8") as stream:
+            json.dump(metadata, stream, sort_keys=True, allow_nan=False)
+            stream.write("\n")
+        trace = getattr(self, "_trace", None)
+        if trace is not None:
+            trace.mark(
+                "dataloader_checkpoint_saved",
+                step=self.global_steps,
+                epoch=snapshot["epoch"],
+                actor_updates_completed=actor_updates,
+                data_sha256=data_hash,
+                input_sha256=snapshot["input_sha256"],
+                boundary="after_consumed_batch",
+                pending_rollout="regenerate_after_resume",
+            )
+
+    def _load_dataloader_checkpoint(self, checkpoint_folder):
+        """Restore the exact consumed cursor, including sampler state at epoch boundaries."""
+        metadata_path = os.path.join(checkpoint_folder, "drv1-dataloader.json")
+        if not os.path.exists(metadata_path):
+            if getattr(self, "_dynamic_resize_enabled", False):
+                raise RuntimeError(
+                    "Dynamic-resize resume requires a consumed-boundary dataloader checkpoint; "
+                    "legacy data.pt may include unconsumed prefetch and cannot be silently promoted"
+                )
+            return super()._load_dataloader_checkpoint(checkpoint_folder)
+
+        def unique_fields(pairs):
+            result = {}
+            for key, value in pairs:
+                if key in result:
+                    raise RuntimeError(f"Duplicated dataloader checkpoint field: {key}")
+                result[key] = value
+            return result
+
+        with open(metadata_path, encoding="utf-8") as stream:
+            metadata = json.load(stream, object_pairs_hook=unique_fields)
+        if (
+            not isinstance(metadata, dict)
+            or type(metadata.get("schema")) is not int
+            or metadata["schema"] != 1
+            or metadata.get("boundary") != "after_consumed_batch"
+            or metadata.get("pending_rollout") != "regenerate_after_resume"
+            or type(metadata.get("global_step")) is not int
+            or metadata["global_step"] != self.global_steps
+            or type(metadata.get("epoch")) is not int
+            or not 0 <= metadata["epoch"] < self.config.trainer.total_epochs
+            or type(metadata.get("steps_per_epoch")) is not int
+            or metadata["steps_per_epoch"] != len(self.train_dataloader)
+            or metadata.get("batch_size") != getattr(self.train_dataloader, "batch_size", None)
+            or type(metadata.get("num_workers")) is not int
+            or metadata["num_workers"] != getattr(self.train_dataloader, "num_workers", 0)
+            or type(metadata.get("actor_updates_completed")) is not int
+            or not 0 <= metadata["actor_updates_completed"] <= self.global_steps
+            or type(metadata.get("critic_warmup")) is not int
+            or metadata["critic_warmup"] != int(self.config.trainer.get("critic_warmup", 0) or 0)
+            or not isinstance(metadata.get("last_input_sha256"), str)
+            or len(metadata["last_input_sha256"]) != 64
+            or any(character not in "0123456789abcdef" for character in metadata["last_input_sha256"])
+        ):
+            raise RuntimeError("Dataloader checkpoint metadata does not match this training position")
+        data_path = os.path.join(checkpoint_folder, "data.pt")
+        if self._dataloader_checkpoint_digest(data_path) != metadata.get("data_sha256"):
+            raise RuntimeError("Dataloader checkpoint bytes differ from the consumed-boundary record")
+        state = torch.load(data_path, weights_only=False)
+        if self._dataloader_checkpoint_digest(data_path) != metadata["data_sha256"]:
+            raise RuntimeError("Dataloader checkpoint changed during restore")
+        self.train_dataloader.load_state_dict(state)
+        self._resume_data_epoch = metadata["epoch"]
+        self._consumed_checkpoint_format = True
+        self._restored_actor_updates = metadata["actor_updates_completed"]
+        trace = getattr(self, "_trace", None)
+        if trace is not None:
+            trace.mark(
+                "dataloader_checkpoint_loaded",
+                step=self.global_steps,
+                epoch=metadata["epoch"],
+                actor_updates_completed=metadata["actor_updates_completed"],
+                data_sha256=metadata["data_sha256"],
+                input_sha256=metadata["last_input_sha256"],
+                boundary="after_consumed_batch",
+                pending_rollout="regenerate_after_resume",
+            )
 
     async def _async_gen_next_batch(self, continuous_iterator, *, batch_id=None, weight_version=None):
         """
@@ -1878,15 +2108,17 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
             epoch, batch_dict = next(continuous_iterator)
         except StopIteration:
             return None
-        except Exception as e:
-            print(f"Error in async_gen_next_batch: {e}")
-            return None
+        loader_checkpoint = None
+        if self._track_consumed_dataloader():
+            loader_checkpoint = {"epoch": epoch, "state": copy.deepcopy(self.train_dataloader.state_dict())}
 
         metrics = {}
         timing_raw = {}
 
         # Create the initial batch from the data loader
         batch = DataProto.from_single_dict(batch_dict)
+        if loader_checkpoint is not None:
+            loader_checkpoint["input_sha256"] = self._checkpoint_input_digest(batch)
 
         # add uid to batch
         batch.non_tensor_batch["uid"] = np.array([str(uuid.uuid4()) for _ in range(len(batch.batch))], dtype=object)
@@ -1927,6 +2159,8 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
             batch.batch["response_mask"] = compute_response_mask(batch)
         if not getattr(self, "_retain_batch_for_overlap", False):
             self._finish_rollout_batch(batch, metrics)
+        if loader_checkpoint is not None:
+            batch.meta_info["_drv1_loader_checkpoint"] = loader_checkpoint
         return metrics, timing_raw, epoch, batch, None
 
     def _finish_rollout_batch(self, batch, metrics):
@@ -2033,14 +2267,33 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
         self.global_steps = 0
 
         # load checkpoint and update weights before doing anything
-        self._load_checkpoint()
         self._startup_fused_first_batch_pending = os.environ.get("VERL_STARTUP_FUSED_FIRST_BATCH") == "1"
+        if self._startup_fused_first_batch_pending and not all(
+            OmegaConf.select(self.config, f"trainer.dynamic_resize.{key}", default=False)
+            for key in ("enable", "shared_pool.enable", "hard_switch.enable")
+        ):
+            raise ValueError("startup-fused first batch requires dynamic resize, shared_pool and hard_switch enabled")
+        self._load_checkpoint()
         if self._startup_fused_first_batch_pending and self.global_steps != 0:
             raise RuntimeError("startup-fused first batch requires a fresh training run")
+        first_actor_step = max(1, int(self.config.trainer.critic_warmup))
+        restored_version = getattr(
+            self, "_restored_actor_updates", max(0, int(self.global_steps) - first_actor_step + 1)
+        )
+        self._trace_actor_version = restored_version
+        self._trace_rollout_version = restored_version
         if getattr(self, "_checkpoint_sync_active", False):
             # A restored step names completed updates, excluding critic-only warmup.
-            first_actor_step = max(1, int(self.config.trainer.critic_warmup))
-            self._checkpoint_weight_version = max(0, int(self.global_steps) - first_actor_step + 1)
+            self._checkpoint_weight_version = restored_version
+        if getattr(self, "_consumed_checkpoint_format", False) and self.global_steps >= self.total_training_steps:
+            if getattr(self, "_trace", None) is not None:
+                self._trace.mark(
+                    "resume_already_complete",
+                    step=self.global_steps,
+                    target_step=self.total_training_steps,
+                    actor_updates_completed=restored_version,
+                )
+            return
         self._fit_update_weights()
 
         # perform validation before training
@@ -2072,6 +2325,7 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
                 expected_first_step=self.global_steps,
                 expected_final_step=self.total_training_steps,
                 resume_global_step=self.global_steps - 1,
+                actor_updates_before=restored_version,
                 total_training_steps=self.total_training_steps,
                 critic_warmup=int(self.config.trainer.get("critic_warmup", 0) or 0),
                 startup_restore_expected=bool(self._startup_fused_first_batch_pending),
@@ -2090,8 +2344,6 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
         # across epoch iterator
         continuous_iterator = self._create_continuous_iterator()
         # Start the first asynchronous generation task.
-        self._trace_rollout_version = 0
-        self._trace_actor_version = 0
         self._trace_batch_id = 0
         _trace = getattr(self, "_trace", None)
         self._trace_batch_id = getattr(self, "_trace_batch_id", 0) + 1
@@ -2102,12 +2354,14 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
                 "gen_task_submit",
                 batch=initial_batch_id,
                 step=self.global_steps - 1,
-                weight_version=0,
+                weight_version=self._trace_rollout_version,
                 submit_path="initial",
                 expected_requests=int(self.config.data.train_batch_size) * int(self.config.actor_rollout_ref.rollout.n),
             )
             batch_data_future = asyncio.create_task(
-                self._async_gen_next_batch(continuous_iterator, batch_id=initial_batch_id, weight_version=0)
+                self._async_gen_next_batch(
+                    continuous_iterator, batch_id=initial_batch_id, weight_version=self._trace_rollout_version
+                )
             )
         else:
             batch_data_future = asyncio.create_task(self._async_gen_next_batch(continuous_iterator))
@@ -2244,7 +2498,26 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
                     expected_requests=int(self.config.data.train_batch_size)
                     * int(self.config.actor_rollout_ref.rollout.n),
                 )
-            _metrics, _timing_raw, epoch, batch, future_reward = await batch_data_future
+            result = await batch_data_future
+            if result is None:
+                raise RuntimeError(f"Dataloader exhausted before requested training step {self.global_steps}")
+            _metrics, _timing_raw, epoch, batch, future_reward = result
+            loader_checkpoint = batch.meta_info.pop("_drv1_loader_checkpoint", None)
+            if self._track_consumed_dataloader():
+                if loader_checkpoint is None or loader_checkpoint["epoch"] != epoch:
+                    raise RuntimeError("The consumed rollout batch is missing its dataloader boundary")
+                self._consumed_dataloader_checkpoint = {
+                    **loader_checkpoint,
+                    "global_step": self.global_steps,
+                }
+                if _trace is not None:
+                    _trace.mark(
+                        "dataloader_batch_consumed",
+                        step=self.global_steps,
+                        epoch=epoch,
+                        batch=self._trace_active_batch,
+                        input_sha256=loader_checkpoint["input_sha256"],
+                    )
             if _trace is not None:
                 _trace.mark(
                     "train_batch_ready",
@@ -2271,6 +2544,13 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
         if early is None or not early["resize/retained_batch_switched"]:
             with marked_timer("sync_rollout_weights", timing_raw, color="purple"):
                 self._fit_update_weights()
+        elif _trace is not None:
+            _trace.mark(
+                "sync_replaced_by_resize",
+                step=self.global_steps,
+                batch=self._trace_active_batch,
+                weight_version=self._trace_rollout_version,
+            )
 
         # async next generation (the defer switch only applies before the last step)
         submit_next = not self.is_last_step and (not defer or early is not None)

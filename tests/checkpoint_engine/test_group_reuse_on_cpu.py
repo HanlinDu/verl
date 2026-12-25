@@ -377,6 +377,62 @@ def _close(manager, reason="shutdown"):
     asyncio.run(manager.close(reason=reason))
 
 
+@pytest.mark.parametrize("reuse", [False, True])
+@pytest.mark.parametrize("record", [False, True])
+@pytest.mark.parametrize("traced", [False, True])
+def test_managed_and_legacy_sync_emit_complete_matching_phases(tmp_path, monkeypatch, reuse, record, traced):
+    runtime = _Runtime(tmp_path)
+    actor, rollout = runtime.groups()
+    manager = runtime.manager(actor, rollout, reuse=reuse, record=record)
+    events = []
+
+    def mark(name, **fields):
+        events.append({"name": name, "ns": time.monotonic_ns(), "source": "driver", **fields})
+
+    recorder = SimpleNamespace(mark=mark) if traced else None
+    monkeypatch.setitem(manager.update_weights.__func__.__globals__, "current_trace", lambda: recorder)
+    spec = importlib.util.spec_from_file_location("sync_contract", ROOT / "scripts/unified_trace_sync.py")
+    analyzer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(analyzer)
+    _sync(manager, 0)
+    _sync(manager, 1)
+    assert len([call for call in runtime.calls if call[1] == "transfer"]) == 8
+    if traced:
+        assert len(analyzer.analyze_sync(events)) == 2
+        outers = [event for event in events if event["name"] == "sync_outer_begin"]
+        assert [event["weight_version"] for event in outers] == [0, 1]
+        if reuse or record:
+            assert manager._sync_context["sync_id"] == outers[-1]["sync_id"]
+            successes = [event for event in runtime.events if event["event"] == "sync_success"]
+            assert [event["sync_id"] for event in successes] == [event["sync_id"] for event in outers]
+        incomplete = [event for event in events if event["name"] != "prepare_group_begin"]
+        with pytest.raises(ValueError, match="prepare_group_begin"):
+            analyzer.analyze_sync(incomplete)
+    else:
+        assert events == []
+    _close(manager)
+
+
+@pytest.mark.parametrize("interruption", [KeyboardInterrupt, SystemExit])
+def test_cleanup_interruption_cannot_replace_sync_failure(tmp_path, monkeypatch, interruption):
+    runtime = _Runtime(tmp_path)
+    actor, rollout = runtime.groups()
+    manager = runtime.manager(actor, rollout, record=True)
+    runtime.transfer_fail.add("a0")
+    close = manager.close
+
+    async def interrupt_cleanup(*, reason):
+        assert reason == "sync_failure"
+        raise interruption("cleanup interrupted")
+
+    monkeypatch.setattr(manager, "close", interrupt_cleanup)
+    with pytest.raises(RuntimeError, match="transfer failed") as caught:
+        _sync(manager, 0)
+    assert any("cleanup also failed" in note.lower() for note in caught.value.__notes__)
+    assert not [event for event in runtime.events if event["event"] == "sync_success"]
+    asyncio.run(close(reason="test_cleanup"))
+
+
 def test_same_signature_retains_actual_objects_and_releases_each_buffer(tmp_path):
     runtime = _Runtime(tmp_path)
     actor, rollout = runtime.groups()
@@ -747,8 +803,8 @@ def test_recorder_fault_deferred_until_created_communicator_is_mapped(recorder_e
 
 
 @pytest.mark.parametrize("failure", ["factory", "native_cache"])
-def test_rank_zero_partial_native_failure_never_claims_cleanup_success(failure, monkeypatch):
-    runtime = _Runtime()
+def test_rank_zero_partial_native_failure_never_claims_cleanup_success(failure, monkeypatch, tmp_path):
+    runtime = _Runtime(tmp_path)
     actor, rollout = runtime.groups()
     manager = runtime.manager(actor, rollout, record=True)
     sender = actor.workers[0]

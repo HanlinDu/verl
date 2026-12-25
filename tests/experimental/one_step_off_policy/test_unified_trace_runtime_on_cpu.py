@@ -25,13 +25,18 @@ driver/analyzer contract drift fails here rather than on a live run.
 
 import ast
 import asyncio
+import copy
+import hashlib
 import itertools
+import json
 import os
 import sys
 import time
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
 SOURCE = ROOT / "verl/experimental/one_step_off_policy/ray_trainer.py"
@@ -54,6 +59,7 @@ METHODS = (
     "_finish_rollout_batch",
     "_async_gen_next_batch",
     "_restore_startup_fused_batch",
+    "_track_consumed_dataloader",
 )
 BATCH_SIZE = 2
 SAMPLES = 2
@@ -175,6 +181,7 @@ def _load_methods():
     namespace = {
         "Any": object,
         "asyncio": asyncio,
+        "copy": copy,
         "os": os,
         "time": time,
         "DataProto": SimpleNamespace(from_single_dict=lambda batch: batch),
@@ -195,6 +202,80 @@ def _load_methods():
     module = ast.Module(body=[_strip_imports(found[name]) for name in METHODS], type_ignores=[])
     exec(compile(ast.fix_missing_locations(module), str(SOURCE), "exec"), namespace)
     return namespace
+
+
+def _load_checkpoint_methods():
+    """Run real checkpoint hooks with TorchData, without importing Ray or GPU workers."""
+    import torch
+
+    base_source = ROOT / "verl/trainer/ppo/ray_trainer.py"
+    base_tree = ast.parse(base_source.read_text())
+    base = next(node for node in base_tree.body if isinstance(node, ast.ClassDef) and node.name == "RayPPOTrainer")
+    base_names = {"_save_dataloader_checkpoint", "_load_dataloader_checkpoint"}
+    base_methods = [
+        _strip_imports(node) for node in base.body if getattr(node, "name", None) in base_names | {"_save_checkpoint"}
+    ]
+    tree = ast.parse(SOURCE.read_text())
+    original = next(
+        node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "OneStepOffRayTrainer"
+    )
+    names = base_names | {
+        "_track_consumed_dataloader",
+        "_checkpoint_input_digest",
+        "_dataloader_checkpoint_digest",
+        "_create_continuous_iterator",
+    }
+    methods = [node for node in original.body if getattr(node, "name", None) in names]
+    assert {node.name for node in methods} == names
+    module = ast.Module(
+        body=[
+            ast.ClassDef(name="CheckpointBase", bases=[], keywords=[], body=base_methods, decorator_list=[]),
+            ast.ClassDef(
+                name="CheckpointTrainer",
+                bases=[ast.Name(id="CheckpointBase", ctx=ast.Load())],
+                keywords=[],
+                body=methods,
+                decorator_list=[],
+            ),
+        ],
+        type_ignores=[],
+    )
+    namespace = {
+        "torch": torch,
+        "os": os,
+        "json": json,
+        "hashlib": hashlib,
+        "local_mkdir_safe": lambda path: Path(path).mkdir(parents=True, exist_ok=True),
+    }
+    exec(compile(ast.fix_missing_locations(module), str(SOURCE), "exec"), namespace)
+    return namespace["CheckpointTrainer"]
+
+
+class _CursorLoader:
+    """Return a mutable state object so tests catch accidental snapshots by reference."""
+
+    def __init__(self, batches):
+        self.batches = batches
+        self.position = {"cursor": 0}
+        self.reads = 0
+        self.batch_size = BATCH_SIZE
+        self.num_workers = 0
+
+    def __iter__(self):
+        while self.position["cursor"] < len(self.batches):
+            index = self.position["cursor"]
+            self.position["cursor"] += 1
+            yield self.batches[index]
+
+    def __len__(self):
+        return len(self.batches)
+
+    def state_dict(self):
+        self.reads += 1
+        return self.position
+
+    def load_state_dict(self, state):
+        self.position = copy.deepcopy(state)
 
 
 RUN_ID = "cpu-runtime"
@@ -309,17 +390,24 @@ def _emit_request_lineage(trace, batch_id, batch_sample_count, worker=0, worker_
 SYNC_COUNTER = itertools.count(1)
 
 
-def _emit_sync_outer(trace, step, weight_version, target_version):
+def _emit_sync_outer(trace, step, weight_version, target_version, *, trainer_step=None):
     """Emit one complete non-naive sync_outer group (manager event contract).
 
     The recorder stamps each mark strictly later than the previous one, so the
     group is nested between the caller's ``sync_begin`` and ``sync_end`` (or
     between ``resize_switch_begin``/``end`` for a switch extra sync).
     """
-    del weight_version, target_version  # versions are carried by driver sync events
     sync_id = f"sync-{next(SYNC_COUNTER)}"
     policy = False
-    trace.mark("sync_outer_begin", sync_id=sync_id, step=step, backend="nccl", naive=False)
+    trace.mark(
+        "sync_outer_begin",
+        sync_id=sync_id,
+        step=step,
+        backend="nccl",
+        naive=False,
+        weight_version=target_version,
+        trainer_step=step if trainer_step is None else trainer_step,
+    )
     trace.mark(
         "kv_cache_release_resume_begin", sync_id=sync_id, step=step, operation="release", rebuild_group_policy=policy
     )
@@ -387,6 +475,7 @@ def _install_driver(namespace, *, total_steps, defer_steps=(), fused=False):
             balance_batch=False,
             critic_warmup=0,
             default_local_dir="/tmp",
+            dynamic_resize={"enable": True, "shared_pool": {"enable": True}, "hard_switch": {"enable": True}},
         ),
         data=_Cfg(train_batch_size=BATCH_SIZE),
         actor_rollout_ref=_Cfg(rollout=_Cfg(n=SAMPLES, temperature=1.0)),
@@ -441,6 +530,8 @@ def _install_driver(namespace, *, total_steps, defer_steps=(), fused=False):
         return batch
 
     def _fit_update_actor(batch):
+        if driver.global_steps < driver.config.trainer.critic_warmup:
+            return batch
         # Stand-in for the expensive actor update: preserve the real base
         # trainer's version bookkeeping and actor_update_* event contract.
         trace = getattr(driver, "_trace", None)
@@ -449,6 +540,8 @@ def _install_driver(namespace, *, total_steps, defer_steps=(), fused=False):
         if trace is not None:
             trace.mark("actor_update_begin", step=driver.global_steps, batch=consumed, version_before=before)
         driver._trace_actor_version = before + 1
+        if getattr(driver, "_checkpoint_sync_active", False):
+            driver._checkpoint_weight_version += 1
         if trace is not None:
             trace.mark(
                 "actor_update_end",
@@ -508,7 +601,7 @@ def _install_driver(namespace, *, total_steps, defer_steps=(), fused=False):
     def _pool_target_size(item):
         return int(item.get("size", 0))
 
-    async def _apply_dynamic_resize_hard_switch(*, item, required_action):
+    async def _apply_dynamic_resize_hard_switch(*, item, required_action, before_update=False):
         observed.restores += 1
         trace = getattr(driver, "_trace", None)
         startup = bool(getattr(driver, "_startup_fused_first_batch_pending", False))
@@ -522,7 +615,14 @@ def _install_driver(namespace, *, total_steps, defer_steps=(), fused=False):
             )
             # dynamic_resize_update_weights syncs directly, outside any step
             # sync_begin/end; the validator must accept it as a switch extra.
-            _emit_sync_outer(trace, driver.global_steps, 0, 0)
+            _emit_sync_outer(
+                trace,
+                driver.global_steps - int(before_update),
+                driver._trace_rollout_version,
+                driver._trace_actor_version,
+                trainer_step=driver.global_steps,
+            )
+        driver._trace_rollout_version = driver._trace_actor_version
         driver._layout = (4, 4)
         if trace is not None:
             trace.mark(
@@ -534,6 +634,8 @@ def _install_driver(namespace, *, total_steps, defer_steps=(), fused=False):
         return {"resize/hard_switch_success": 1.0}
 
     def _fit_update_weights():
+        if driver.global_steps < driver.config.trainer.critic_warmup:
+            return
         observed.syncs.append(driver.global_steps)
         trace = getattr(driver, "_trace", None)
         before = getattr(driver, "_trace_rollout_version", 0)
@@ -589,6 +691,465 @@ def _events(driver):
     return list(driver._trace.events)
 
 
+def _precheck_failure_events():
+    """Actual driver control flow with an explicitly synthetic worker fault."""
+    driver, _observed = _install_driver(_load_methods(), total_steps=6, defer_steps=(2,))
+    driver._normalize_dynamic_resize_schedule = lambda: [{"step": 2}, {"step": 4}]
+    binding = {
+        "case": "failure-cleanup",
+        "profile": "h20-8",
+        "run_id": "f" * 32,
+        "candidate": {"synthetic": True},
+    }
+    captured = {}
+
+    async def fail_resize(*, before_update=False):
+        if driver.global_steps != 2:
+            return {}
+        driver._trace.mark("resize_proposal", step=2, decision="accepted", target_actor=6, target_rollout=2)
+        driver._trace.mark(
+            "resize_switch_begin",
+            step=2,
+            switch_kind="scheduled",
+            from_actor=4,
+            from_rollout=4,
+            to_actor=6,
+            to_rollout=2,
+        )
+        captured.update(
+            schema=1,
+            scope="candidate",
+            case_binding=binding,
+            run_id=binding["run_id"],
+            rank=0,
+            world_size=8,
+            old_ranks=list(range(4)),
+            new_ranks=list(range(6)),
+            injection_point="precheck-before-target-build",
+            error_type="RuntimeError",
+            message=f"DRV1_RESIZE_PRECHECK_FAULT:{binding['run_id']}:rank0",
+            boot_id=BOOT_ID,
+            time_namespace=TIME_NAMESPACE,
+            monotonic_ns=time.monotonic_ns(),
+        )
+        raise RuntimeError(captured["message"])
+
+    driver._maybe_dynamic_resize = fail_resize
+    with pytest.raises(RuntimeError, match="DRV1_RESIZE_PRECHECK_FAULT"):
+        asyncio.run(driver.fit())
+    events = _events(driver)
+    clock = {
+        "run_id": RUN_ID,
+        "boot_id": BOOT_ID,
+        "time_namespace": TIME_NAMESPACE,
+        "source": "driver",
+        "start_mono_ns": 0,
+        "case_binding": binding,
+    }
+    return clock, events, captured
+
+
+def test_failure_prefix_does_not_fabricate_a_successful_training_tail():
+    clock, events, receipt = _precheck_failure_events()
+    result = audit.analyze_failure_prefix(clock, events, receipt)
+    assert result["status"] == "expected_failure"
+    assert result["completed_steps"] == [1]
+    assert result["completed_actor_updates"] == [1, 2]
+    assert len(result["completed_sync_ids"]) == 3
+    with pytest.raises(ValueError, match="training_complete"):
+        audit.analyze(clock, events)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "wrong_clock",
+        "wrong_binding",
+        "missing_update",
+        "extra_batch",
+        "committed_layout",
+        "after_failure_publish",
+        "unplanned",
+        "rejected",
+        "wrong_target",
+        "early_proposal",
+    ],
+)
+def test_failure_prefix_rejects_unproven_or_inconsistent_failures(fault):
+    clock, events, receipt = _precheck_failure_events()
+    if fault == "wrong_clock":
+        receipt["boot_id"] = "another-boot"
+    elif fault == "wrong_binding":
+        receipt["case_binding"] = {**receipt["case_binding"], "case": "resize"}
+    elif fault == "missing_update":
+        events = [event for event in events if not (event["name"] == "actor_update_end" and event["step"] == 2)]
+    elif fault == "extra_batch":
+        submit = dict(next(event for event in events if event["name"] == "gen_task_submit"), batch=99)
+        events.append(submit)
+    elif fault == "committed_layout":
+        events.append({**events[-1], "name": "resize_switch_end", "success": True})
+    elif fault == "after_failure_publish":
+        next(event for event in events if event["name"] == "sync_outer_end")["ns"] = receipt["monotonic_ns"] + 1
+    elif fault == "unplanned":
+        next(event for event in events if event["name"] == "fit_begin")["scheduled_proposals"] = []
+    else:
+        proposal = next(event for event in events if event["name"] == "resize_proposal")
+        if fault == "rejected":
+            proposal["decision"] = "rejected"
+        elif fault == "wrong_target":
+            proposal["target_actor"] = 2
+        else:
+            proposal["ns"] = next(event for event in events if event["name"] == "actor_update_begin")["ns"]
+    with pytest.raises(ValueError):
+        audit.analyze_failure_prefix(clock, events, receipt)
+
+
+def _checkpoint_driver(total_steps=6):
+    checkpoint_class = _load_checkpoint_methods()
+    driver, observed = _install_driver(_load_methods(), total_steps=total_steps)
+    driver.config.trainer.total_epochs = 3
+    driver.config.trainer.save_freq = 3
+    driver._dynamic_resize_enabled = True
+    driver.train_dataloader = _CursorLoader(_make_batches(7))
+    driver._create_continuous_iterator = lambda: ((0, batch) for batch in driver.train_dataloader)
+    driver._checkpoint_input_digest = lambda batch: hashlib.sha256(json.dumps(batch.rows).encode()).hexdigest()
+    driver._dataloader_checkpoint_digest = checkpoint_class._dataloader_checkpoint_digest
+    driver._save_dataloader_checkpoint = _bound(checkpoint_class._save_dataloader_checkpoint, driver)
+    driver._load_dataloader_checkpoint = _bound(checkpoint_class._load_dataloader_checkpoint, driver)
+    return driver, observed
+
+
+def test_periodic_checkpoint_saves_consumed_cursor_not_the_prefetched_cursor(tmp_path):
+    import torch
+
+    driver, observed = _checkpoint_driver()
+    checkpoint = tmp_path / "global_step_3"
+    checkpoint.mkdir()
+    cursor_at_save = []
+    update = driver._fit_update_actor
+
+    def checked_update(batch):
+        assert "_drv1_loader_checkpoint" not in batch.meta_info
+        return update(batch)
+
+    driver._fit_update_actor = checked_update
+
+    def save_periodically():
+        if driver.global_steps == 3:
+            cursor_at_save.append(driver.train_dataloader.position["cursor"])
+            driver._save_dataloader_checkpoint(checkpoint)
+
+    driver._fit_save_checkpoint = save_periodically
+    asyncio.run(driver.fit())
+    assert cursor_at_save == [4]
+    assert torch.load(checkpoint / "data.pt", weights_only=False) == {"cursor": 3}
+    metadata = json.loads((checkpoint / "drv1-dataloader.json").read_text())
+    assert metadata["global_step"] == metadata["actor_updates_completed"] == 3
+    assert metadata["boundary"] == "after_consumed_batch"
+    assert len(_named(_events(driver), "dataloader_batch_consumed")) == 6
+    resumed, continued = _checkpoint_driver()
+    resumed.config.trainer.save_freq = -1
+
+    def restore():
+        resumed.global_steps = 3
+        resumed._load_dataloader_checkpoint(checkpoint)
+
+    resumed._load_checkpoint = restore
+    asyncio.run(resumed.fit())
+    assert [rows for _identity, rows in continued.generated] == [rows for _identity, rows in observed.generated][3:]
+    assert _named(_events(resumed), "actor_update_begin")[0]["version_before"] == 3
+    assert len(_named(_events(resumed), "dataloader_batch_consumed")) == 3
+    _analyze(_events(resumed))
+
+
+@pytest.mark.parametrize(
+    "enabled,save_freq,restored,expected_reads",
+    [(False, -1, False, 0), (False, 3, False, 0), (True, -1, False, 0), (True, 3, False, 2), (False, -1, True, 2)],
+)
+def test_loader_snapshots_are_inactive_on_the_default_or_noncheckpointing_path(
+    enabled, save_freq, restored, expected_reads
+):
+    driver, _observed = _checkpoint_driver(total_steps=2)
+    driver._dynamic_resize_enabled = enabled
+    driver.config.trainer.save_freq = save_freq
+    driver._consumed_checkpoint_format = restored
+    asyncio.run(driver.fit())
+    assert driver.train_dataloader.reads == expected_reads
+
+
+def test_loader_error_is_not_replaced_by_unpacking_none():
+    driver, _observed = _install_driver(_load_methods(), total_steps=2)
+    original = OSError("synthetic data read failure")
+
+    def broken():
+        raise original
+        yield
+
+    with pytest.raises(OSError) as caught:
+        asyncio.run(driver._async_gen_next_batch(broken()))
+    assert caught.value is original
+
+
+def test_loader_exhaustion_before_the_requested_step_is_an_explicit_failure():
+    driver, _observed = _install_driver(_load_methods(), total_steps=2)
+    driver.global_steps = 1
+    driver.metrics = {}
+    driver.timing_raw = {}
+
+    async def exhausted():
+        return None
+
+    async def consume():
+        await driver._fit_generate(asyncio.create_task(exhausted()), iter(()))
+
+    with pytest.raises(RuntimeError, match="exhausted before requested training step 1"):
+        asyncio.run(consume())
+
+
+@pytest.mark.parametrize("completed,target", [(6, 6), (6, 4)])
+def test_already_completed_resume_does_not_generate_train_or_publish_again(completed, target):
+    driver, observed = _install_driver(_load_methods(), total_steps=target)
+
+    def restore():
+        driver.global_steps = completed
+        driver._consumed_checkpoint_format = True
+        driver._restored_actor_updates = completed
+
+    driver._load_checkpoint = restore
+    asyncio.run(driver.fit())
+    assert observed.generated == observed.updates == observed.syncs == []
+    assert _named(_events(driver), "resume_already_complete")[0]["actor_updates_completed"] == completed
+
+
+def test_driver_propagates_the_explicit_checkpoint_actor_count():
+    """Isolate counter propagation; real checkpoint hooks separately reject changed warmup."""
+    driver, _observed = _install_driver(_load_methods(), total_steps=4)
+
+    def restore():
+        driver.global_steps = 3
+        driver._consumed_checkpoint_format = True
+        driver._restored_actor_updates = 0
+
+    driver._load_checkpoint = restore
+    driver._track_consumed_dataloader = lambda: False
+    asyncio.run(driver.fit())
+    assert _named(_events(driver), "actor_update_begin")[0]["version_before"] == 0
+    assert _named(_events(driver), "actor_update_end")[0]["version_after"] == 1
+    _analyze(_events(driver))
+
+
+@pytest.mark.parametrize("workers", [0, 2])
+@pytest.mark.parametrize("checkpoint_step", [3, 4, 5])
+def test_real_torchdata_resume_keeps_prompt_order_across_prefetch_and_epoch_boundaries(
+    tmp_path, workers, checkpoint_step
+):
+    import torch
+    from torchdata.stateful_dataloader import StatefulDataLoader
+    from torchdata.stateful_dataloader.sampler import RandomSampler
+
+    checkpoint_class = _load_checkpoint_methods()
+
+    def trainer():
+        dataset = list(range(12))
+        loader = StatefulDataLoader(
+            dataset,
+            batch_size=3,
+            sampler=RandomSampler(dataset, generator=torch.Generator().manual_seed(17)),
+            num_workers=workers,
+            timeout=20 if workers else 0,
+        )
+        owner = checkpoint_class()
+        owner.train_dataloader = loader
+        owner.config = _Cfg(trainer=_Cfg(total_epochs=3, save_freq=3))
+        owner._dynamic_resize_enabled = True
+        owner._trace = _Recorder()
+        return owner
+
+    original, resumed = trainer(), trainer()
+    checkpoint = tmp_path / f"global_step_{checkpoint_step}"
+    checkpoint.mkdir()
+    try:
+        iterator = original._create_continuous_iterator()
+        control = []
+        prefetched = None
+        for step in range(1, 9):
+            epoch, batch = next(iterator) if prefetched is None else prefetched
+            prefetched = None
+            control.append((epoch, batch.tolist()))
+            if step == checkpoint_step:
+                input_batch = SimpleNamespace(batch={"input_ids": batch.unsqueeze(1)})
+                original._consumed_dataloader_checkpoint = {
+                    "global_step": step,
+                    "epoch": epoch,
+                    "state": copy.deepcopy(original.train_dataloader.state_dict()),
+                    "input_sha256": original._checkpoint_input_digest(input_batch),
+                }
+                prefetched = next(iterator)
+                original.global_steps = original._trace_actor_version = step
+                original._save_dataloader_checkpoint(checkpoint)
+        resumed.global_steps = checkpoint_step
+        resumed._load_dataloader_checkpoint(checkpoint)
+        following = resumed._create_continuous_iterator()
+        actual = []
+        for _step in range(checkpoint_step + 1, 9):
+            epoch, batch = next(following)
+            actual.append((epoch, batch.tolist()))
+        assert actual == control[checkpoint_step:]
+        assert resumed._restored_actor_updates == checkpoint_step
+    finally:
+        for owner in (original, resumed):
+            iterator = getattr(owner.train_dataloader, "_iterator", None)
+            if hasattr(iterator, "_shutdown_workers"):
+                iterator._shutdown_workers()
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing",
+        "corrupt_data",
+        "wrong_step",
+        "wrong_epoch",
+        "wrong_length",
+        "warmup",
+        "batch_size",
+        "workers",
+        "duplicate",
+        "malformed",
+    ],
+)
+def test_consumed_checkpoint_restore_rejects_missing_or_mismatched_evidence(tmp_path, fault):
+    import torch
+
+    checkpoint_class = _load_checkpoint_methods()
+    trainer = checkpoint_class()
+    trainer.config = _Cfg(trainer=_Cfg(total_epochs=3, save_freq=3))
+    trainer._dynamic_resize_enabled = True
+    trainer.train_dataloader = _CursorLoader(_make_batches(7))
+    trainer.global_steps = trainer._trace_actor_version = 3
+    trainer._consumed_dataloader_checkpoint = {
+        "global_step": 3,
+        "epoch": 0,
+        "state": {"cursor": 3},
+        "input_sha256": "a" * 64,
+    }
+    trainer._save_dataloader_checkpoint(tmp_path)
+    path = tmp_path / "drv1-dataloader.json"
+    if fault == "missing":
+        path.unlink()
+    elif fault == "corrupt_data":
+        torch.save({"cursor": 4}, tmp_path / "data.pt")
+    elif fault == "duplicate":
+        path.write_text('{"schema":1,"schema":1}')
+    elif fault == "malformed":
+        path.write_text("[]")
+    else:
+        record = json.loads(path.read_text())
+        fields = {
+            "wrong_step": "global_step",
+            "wrong_epoch": "epoch",
+            "wrong_length": "steps_per_epoch",
+            "warmup": "critic_warmup",
+            "batch_size": "batch_size",
+            "workers": "num_workers",
+        }
+        record[fields[fault]] = 99
+        path.write_text(json.dumps(record))
+    with pytest.raises(RuntimeError):
+        trainer._load_dataloader_checkpoint(tmp_path)
+    assert trainer.train_dataloader.position["cursor"] == 0
+
+
+def test_prompt_fingerprint_covers_order_shape_dtype_and_optional_masks():
+    import torch
+
+    checkpoint_class = _load_checkpoint_methods()
+    prompt = torch.tensor([[1, 2], [3, 4]], dtype=torch.int64)
+    base = SimpleNamespace(batch={"input_ids": prompt})
+    digest = checkpoint_class._checkpoint_input_digest(base)
+    variants = (
+        SimpleNamespace(batch={"input_ids": prompt.flip(0)}),
+        SimpleNamespace(batch={"input_ids": prompt.reshape(1, 4)}),
+        SimpleNamespace(batch={"input_ids": prompt.to(torch.int32)}),
+        SimpleNamespace(batch={"input_ids": prompt, "attention_mask": torch.ones_like(prompt)}),
+    )
+    assert all(checkpoint_class._checkpoint_input_digest(variant) != digest for variant in variants)
+    assert checkpoint_class._checkpoint_input_digest(base) == digest
+    with pytest.raises(RuntimeError, match="input_ids"):
+        checkpoint_class._checkpoint_input_digest(SimpleNamespace(batch={}))
+
+
+@pytest.mark.parametrize("fault", ["missing_boundary", "metadata_write"])
+def test_failed_data_checkpoint_does_not_advance_the_latest_tracker(tmp_path, monkeypatch, fault):
+    import builtins
+
+    checkpoint_class = _load_checkpoint_methods()
+    trainer = checkpoint_class()
+    trainer.config = _Cfg(
+        trainer=_Cfg(total_epochs=3, save_freq=3, default_local_dir=str(tmp_path), default_hdfs_dir=None),
+        actor_rollout_ref=_Cfg(actor=_Cfg(checkpoint={"async_save": False})),
+    )
+    trainer._dynamic_resize_enabled = True
+    trainer.train_dataloader = _CursorLoader(_make_batches(7))
+    trainer.global_steps = trainer._trace_actor_version = 3
+    trainer.use_critic = False
+    actor_saves = []
+    trainer.actor_rollout_wg = SimpleNamespace(save_checkpoint=lambda *args, **kwargs: actor_saves.append(args))
+    tracker = tmp_path / "latest_checkpointed_iteration.txt"
+    tracker.write_text("2")
+    if fault == "metadata_write":
+        trainer._consumed_dataloader_checkpoint = {
+            "global_step": 3,
+            "epoch": 0,
+            "state": {"cursor": 3},
+            "input_sha256": "a" * 64,
+        }
+        original_open = builtins.open
+
+        def fail_metadata(path, *args, **kwargs):
+            if str(path).endswith("drv1-dataloader.json"):
+                raise OSError("synthetic metadata disk failure")
+            return original_open(path, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "open", fail_metadata)
+    with pytest.raises((RuntimeError, OSError)):
+        trainer._save_checkpoint()
+    assert actor_saves
+    assert tracker.read_text() == "2"
+
+
+def test_disabled_legacy_checkpoint_path_keeps_its_existing_loader_contract(tmp_path):
+    import torch
+
+    checkpoint_class = _load_checkpoint_methods()
+    trainer = checkpoint_class()
+    trainer.config = _Cfg(trainer=_Cfg(save_freq=3, total_epochs=3))
+    trainer._dynamic_resize_enabled = False
+    trainer.train_dataloader = _CursorLoader(_make_batches(7))
+    trainer.train_dataloader.position["cursor"] = 4
+    trainer.global_steps = 3
+    trainer._save_dataloader_checkpoint(tmp_path)
+    assert torch.load(tmp_path / "data.pt", weights_only=False) == {"cursor": 4}
+    assert not (tmp_path / "drv1-dataloader.json").exists()
+    trainer.train_dataloader.position["cursor"] = 0
+    trainer._load_dataloader_checkpoint(tmp_path)
+    assert trainer.train_dataloader.position["cursor"] == 4
+    assert not getattr(trainer, "_consumed_checkpoint_format", False)
+
+
+@pytest.mark.parametrize("fault", ["initial_count", "after_count"])
+def test_analyzer_requires_the_actual_completed_actor_count(fault):
+    driver, _observed = _install_driver(_load_methods(), total_steps=2)
+    asyncio.run(driver.fit())
+    events = copy.deepcopy(_events(driver))
+    if fault == "initial_count":
+        _named(events, "fit_begin")[0]["actor_updates_before"] = 99
+    else:
+        _named(events, "actor_update_end")[0]["version_after"] = 99
+    with pytest.raises(ValueError, match="actor versions"):
+        _analyze(events)
+
+
 def _named(events, name):
     return [event for event in events if event["name"] == name]
 
@@ -602,6 +1163,62 @@ def _analyze(events):
         "start_mono_ns": 0,
     }
     return audit.analyze(clock, events)
+
+
+@pytest.mark.parametrize("tracing", [False, True])
+@pytest.mark.parametrize("warmup", [False, True])
+def test_real_actor_update_records_durable_metrics_without_extra_calls(tracing, warmup):
+    from verl.utils.metric import reduce_metrics
+
+    source = ROOT / "verl/experimental/separation/ray_trainer.py"
+    tree = ast.parse(source.read_text())
+    owner = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "SeparateRayPPOTrainer")
+    method = next(node for node in owner.body if getattr(node, "name", None) == "_fit_update_actor")
+    events = []
+    calls = []
+
+    def clock():
+        assert tracing, "Disabled trace must not read an extra clock"
+        return 123456
+
+    def update(batch):
+        calls.append(batch)
+        return SimpleNamespace(meta_info={"metrics": {"actor/grad_norm": [0.4, 0.6], "actor/loss": [0.2, 0.4]}})
+
+    namespace = {
+        "DataProto": object,
+        "marked_timer": lambda *args, **kwargs: nullcontext(),
+        "reduce_metrics": reduce_metrics,
+        "time": SimpleNamespace(monotonic_ns=clock),
+    }
+    exec(compile(ast.Module(body=[method], type_ignores=[]), str(source), "exec"), namespace)
+    driver = SimpleNamespace(
+        config=SimpleNamespace(trainer=SimpleNamespace(critic_warmup=2 if warmup else 0)),
+        global_steps=1,
+        metrics={},
+        timing_raw={},
+        _trace=(
+            SimpleNamespace(mark=lambda name, **fields: events.append({"name": name, **fields})) if tracing else None
+        ),
+        _trace_actor_version=4,
+        _trace_active_batch=3,
+        _checkpoint_sync_active=True,
+        _checkpoint_weight_version=4,
+        _update_actor=update,
+    )
+    batch = object()
+    assert namespace["_fit_update_actor"](driver, batch) is batch
+    assert calls == ([] if warmup else [batch])
+    assert driver._trace_actor_version == driver._checkpoint_weight_version == (4 if warmup else 5)
+    if tracing and not warmup:
+        end = events[-1]
+        assert end["name"] == "actor_update_end"
+        assert end["ns"] == 123456
+        assert end["metrics"]["actor/grad_norm"] == pytest.approx(0.5)
+        assert end["metrics"]["actor/loss"] == pytest.approx(0.3)
+        assert all(type(value) is float for value in end["metrics"].values())
+    else:
+        assert events == []
 
 
 def test_normal_two_step_flow_keeps_batch_and_version_lineage():
@@ -696,3 +1313,107 @@ def test_trace_disabled_driver_still_completes_control_flow():
     assert observed.updates == [(1, 1), (2, 2)]
     assert observed.syncs == [0, 1, 2]
     assert observed.defer_decisions == [(1, False)]
+
+
+@pytest.mark.parametrize("managed", [False, True])
+@pytest.mark.parametrize("warmup, expected_version", [(0, 3), (2, 2), (5, 0)])
+def test_resume_initial_batch_uses_actual_actor_version(managed, warmup, expected_version):
+    driver, observed = _install_driver(_load_methods(), total_steps=4)
+    driver._checkpoint_sync_active = managed
+    driver.config.trainer.critic_warmup = warmup
+    driver._load_checkpoint = lambda: setattr(driver, "global_steps", 3)
+    asyncio.run(driver.fit())
+    initial = _named(_events(driver), "gen_task_submit")[0]
+    assert initial["weight_version"] == expected_version
+    assert _named(_events(driver), "gen_batch_begin")[0]["weight_version"] == expected_version
+    assert _named(_events(driver), "gen_batch_end")[0]["weight_version"] == expected_version
+    updates = _named(_events(driver), "actor_update_begin")
+    if warmup <= 4:
+        assert updates[0]["version_before"] == expected_version
+    else:
+        assert updates == []
+    if managed:
+        assert driver._checkpoint_weight_version == expected_version + int(warmup <= 4)
+    _analyze(_events(driver))
+
+
+@pytest.mark.parametrize("disabled", ["enable", "shared_pool", "hard_switch"])
+def test_startup_fusion_rejects_disabled_resize_before_generation(monkeypatch, disabled):
+    monkeypatch.setenv("VERL_STARTUP_FUSED_FIRST_BATCH", "1")
+    driver, observed = _install_driver(_load_methods(), total_steps=2, fused=True)
+    driver.config.trainer.dynamic_resize[disabled] = False if disabled == "enable" else {"enable": False}
+    with pytest.raises(ValueError, match="shared_pool and hard_switch enabled"):
+        asyncio.run(driver.fit())
+    assert observed.generated == []
+    assert observed.updates == []
+    assert observed.restores == 0
+
+
+def _retained_run(*, decision="accepted", traced=True, switch_step=2):
+    driver, observed = _install_driver(_load_methods(), total_steps=3, defer_steps=(switch_step,))
+    driver._retain_batch_for_overlap = True
+    driver._normalize_dynamic_resize_schedule = lambda: [{"step": switch_step}]
+    if not traced:
+        driver._trace = None
+
+    async def resize(*, before_update=False):
+        if not before_update:
+            return {}
+        assert driver.global_steps == switch_step
+        if driver._trace is not None:
+            driver._trace.mark("resize_proposal", step=switch_step, decision=decision)
+        switched = decision == "accepted"
+        if switched:
+            await driver._apply_dynamic_resize_hard_switch(item={}, required_action="expand_train", before_update=True)
+        return {"resize/retained_batch_switched": float(switched)}
+
+    driver._maybe_dynamic_resize = resize
+    asyncio.run(driver.fit())
+    return driver, observed
+
+
+@pytest.mark.parametrize("decision", ["accepted", "rejected", "hold"])
+@pytest.mark.parametrize("traced", [False, True])
+def test_retained_sync_replacement_is_explicit_and_consumed_once(decision, traced):
+    driver, observed = _retained_run(decision=decision, traced=traced)
+    assert observed.syncs == ([0, 1, 3] if decision == "accepted" else [0, 1, 2, 3])
+    assert observed.updates == [(1, 1), (2, 2), (3, 3)]
+    assert len(observed.generated) == 3
+    if traced:
+        result = _analyze(_events(driver))
+        assert [row["batch"] for row in result["steps"]] == [1, 2, 3]
+        replacements = _named(_events(driver), "sync_replaced_by_resize")
+        assert len(replacements) == int(decision == "accepted")
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["missing_marker", "duplicate_marker", "missing_transfer", "wrong_version", "rejected", "duplicate_sync"],
+)
+def test_retained_sync_replacement_rejects_incomplete_or_duplicate_evidence(fault):
+    driver, _ = _retained_run()
+    events = [dict(event) for event in _events(driver)]
+    marker = _named(events, "sync_replaced_by_resize")[0]
+    switch = next(event for event in events if event["name"] == "resize_switch_begin")
+    finish = next(event for event in events if event["name"] == "resize_switch_end")
+    publication = next(
+        event for event in events if event["name"] == "sync_outer_begin" and switch["ns"] <= event["ns"] <= finish["ns"]
+    )
+    if fault == "missing_marker":
+        events.remove(marker)
+    elif fault == "duplicate_marker":
+        events.append(dict(marker))
+    elif fault == "missing_transfer":
+        events = [
+            event
+            for event in events
+            if not (event["name"] == "transfer_end" and event.get("sync_id") == publication["sync_id"])
+        ]
+    elif fault == "wrong_version":
+        publication["weight_version"] += 1
+    elif fault == "rejected":
+        _named(events, "resize_proposal")[0]["decision"] = "rejected"
+    else:
+        events.append(dict(publication, sync_id="duplicate-publication"))
+    with pytest.raises(ValueError):
+        _analyze(events)

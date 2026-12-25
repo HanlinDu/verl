@@ -334,7 +334,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
         raises: there is no checkpoint fallback.
         """
         # Imported here so that workers of recipes that never resize do not load the FSDP2 resize module.
-        from verl.utils.fsdp_resize import raise_if_any_failed
+        from verl.utils.fsdp_resize import inject_resize_precheck_failure, raise_if_any_failed
 
         rank = torch.distributed.get_rank()
         in_old, in_new = rank in old_ranks, rank in new_ranks
@@ -359,6 +359,7 @@ class TrainingWorker(Worker, DistProfilerExtension):
                 if in_new:
                     try:
                         self.engine.check_gpu_direct_resize_supported()
+                        inject_resize_precheck_failure(old_ranks, new_ranks, rank)
                     except Exception as exc:  # noqa: BLE001
                         error = f"rank {rank}: {type(exc).__name__}: {exc}"
                 raise_if_any_failed(error, transfer_group, device)
@@ -375,8 +376,16 @@ class TrainingWorker(Worker, DistProfilerExtension):
                     self.engine.transfer_resize_state(old_ranks, new_ranks, transfer_group, low_memory=low_memory)
                 )
                 stats["status"] = "member" if in_new else "sender"
-        except Exception:
-            self.engine.abort_resize()
+        except BaseException as error:
+            try:
+                self.engine.abort_resize()
+            except BaseException as cleanup_error:
+                try:
+                    if hasattr(error, "add_note"):
+                        error.add_note(f"Resize target cleanup also failed: {cleanup_error!r}")
+                    logger.error("Resize target cleanup failed while preserving the original error: %r", cleanup_error)
+                except BaseException:
+                    pass
             raise
         # Peak while old and new runtimes coexist; the main sizing constraint for larger models.
         stats["peak_alloc_bytes"] = int(device_module.max_memory_allocated())

@@ -15,13 +15,14 @@
 """Validate a single one-step trace and export JSON. No Ray, torch or GPU imports."""
 
 import argparse
+import hashlib
 import json
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
 from unified_trace_requests import analyze_requests
-from unified_trace_sync import analyze_sync_for_run
+from unified_trace_sync import analyze_sync, analyze_sync_for_run, validate_expected_sync
 
 
 def require(condition, message):
@@ -44,11 +45,24 @@ def load_run(directory):
                     all(clock[k] == event[k] for k in ("run_id", "boot_id", "time_namespace")),
                     f"incomparable clocks or run: {path.name}",
                 )
+                if "case_binding" in clock:
+                    require(event.get("case_binding") == clock["case_binding"], "event belongs to another DRV1 case")
                 source = event["source"]
                 require(event["seq"] == next_seq[source], f"lost or repeated event in {source}")
                 require(type(event["ns"]) is int and event["ns"] >= clock["start_mono_ns"], "invalid timestamp")
                 next_seq[source] += 1
                 events.append(event)
+    if "case_binding" in clock:
+        snapshots = [event for event in events if event["name"] == "driver_config"]
+        require(len(snapshots) == 1, "bound trace requires exactly one resolved driver configuration")
+        snapshot = snapshots[0]
+        require(snapshot["source"] == clock["source"], "configuration snapshot has wrong source")
+        require(snapshot.get("filename") == "resolved-config.json", "invalid configuration snapshot filename")
+        payload = (directory / "resolved-config.json").read_bytes()
+        require(hashlib.sha256(payload).hexdigest() == snapshot.get("sha256"), "configuration snapshot was modified")
+        config = json.loads(payload)
+        require(config.get("source") == clock["source"], "configuration file has wrong source")
+        require(config.get("case_binding") == clock["case_binding"], "configuration belongs to another DRV1 case")
     return clock, events
 
 
@@ -163,6 +177,11 @@ def analyze(clock, events):
     spans += switch_spans(by_name, fit, starts, ends)
     expected_updates = {k for k in steps if k >= fit["critic_warmup"]}
     require(set(updates) == set(updated) == expected_updates, "missing or extra actor update")
+    actor_version = fit.get(
+        "actor_updates_before",
+        max(0, int(fit.get("resume_global_step", 0)) - max(1, int(fit["critic_warmup"])) + 1),
+    )
+    require(type(actor_version) is int and actor_version >= 0, "invalid initial actor update count")
     requests = analyze_requests(events, submit, origin)
     result = []
     previous_end = fit["ns"]
@@ -187,6 +206,18 @@ def analyze(clock, events):
         spans.append(("wait", w0, w1))
         u0 = u1 = duration = None
         if step in updates:
+            require(
+                type(updates[step].get("version_before")) is int
+                and updates[step]["version_before"] == actor_version
+                and type(updated[step].get("version_after")) is int
+                and updated[step]["version_after"] == actor_version + 1,
+                "actor versions do not count actual completed updates",
+            )
+            if "version_before" in updated[step]:
+                require(
+                    updated[step]["version_before"] == actor_version, "actor update end has a different input version"
+                )
+            actor_version += 1
             u0, u1 = interval(updates[step]["ns"], updated[step]["ns"], "update")
             require(w1 <= u0 <= u1 <= end and updates[step]["batch"] == updated[step]["batch"] == batch, "wrong update")
             duration = u1 - u0
@@ -232,12 +263,142 @@ def analyze(clock, events):
     }
 
 
+def analyze_failure_prefix(clock, events, fault):
+    """Verify a genuine first precheck failure without synthesizing a successful training tail."""
+    binding = clock.get("case_binding")
+    require(isinstance(binding, dict) and binding.get("case") == "failure-cleanup", "unbound failure prefix")
+    world = fault.get("world_size")
+    require(type(world) is int and world in (8, 16), "invalid failure world size")
+    expected_old, expected_new = list(range(world // 2)), list(range(3 * world // 4))
+    require(
+        fault.get("schema") == 1
+        and fault.get("scope") == "candidate"
+        and fault.get("case_binding") == binding
+        and fault.get("run_id") == binding["run_id"]
+        and fault.get("rank") == 0
+        and fault.get("old_ranks") == expected_old
+        and fault.get("new_ranks") == expected_new
+        and fault.get("injection_point") == "precheck-before-target-build"
+        and fault.get("error_type") == "RuntimeError"
+        and fault.get("message") == f"DRV1_RESIZE_PRECHECK_FAULT:{binding['run_id']}:rank0",
+        "fault receipt does not describe the declared precheck",
+    )
+    require(
+        fault.get("boot_id") == clock["boot_id"] and fault.get("time_namespace") == clock["time_namespace"],
+        "fault receipt uses an incomparable clock",
+    )
+    require(type(fault.get("monotonic_ns")) is int, "fault receipt lacks a monotonic timestamp")
+    fit = one([event for event in events if event["name"] == "fit_begin"], "fit_begin")
+    require(
+        fit["source"] == clock["source"]
+        and fit.get("expected_first_step") == 1
+        and fit.get("expected_final_step") == 6
+        and fit.get("critic_warmup") == 0
+        and fit.get("actor_updates_before", 0) == 0,
+        "failure prefix does not start the declared six-step training run",
+    )
+    switch = one([event for event in events if event["name"] == "resize_switch_begin"], "failed resize attempt")
+    proposal = one([event for event in events if event["name"] == "resize_proposal"], "failed resize proposal")
+    require(
+        [item["step"] for item in fit["scheduled_proposals"] if item["step"] <= 2] == [2]
+        and proposal.get("source") == fit["source"]
+        and proposal.get("step") == 2
+        and proposal.get("decision") == "accepted"
+        and [proposal.get("target_actor"), proposal.get("target_rollout")] == [3 * world // 4, world // 4]
+        and fit["ns"] <= proposal["ns"] <= switch["ns"],
+        "failure was not an accepted first scheduled proposal",
+    )
+    require(
+        switch.get("source") == fit["source"]
+        and switch.get("step") == 2
+        and switch.get("switch_kind") == "scheduled"
+        and [switch.get(key) for key in ("from_actor", "from_rollout", "to_actor", "to_rollout")]
+        == [world // 2, world // 2, 3 * world // 4, world // 4]
+        and switch["ns"] <= fault["monotonic_ns"],
+        "fault did not occur in the actual first resize attempt",
+    )
+    require(
+        not any(event["name"] in {"resize_switch_end", "resize_state_check", "training_complete"} for event in events),
+        "failed precheck reported a completed transfer/layout/training",
+    )
+    starts = indexed(events, "step_begin", "step")
+    ends = indexed(events, "step_complete", "step")
+    need = indexed(events, "train_need_batch", "step")
+    ready = indexed(events, "train_batch_ready", "step")
+    updates = indexed(events, "actor_update_begin", "step")
+    updated = indexed(events, "actor_update_end", "step")
+    require(
+        set(starts) == set(need) == set(ready) == set(updates) == set(updated) == {1, 2} and set(ends) == {1},
+        "failure prefix omits or repeats a completed update",
+    )
+    submit = indexed(events, "gen_task_submit", "batch")
+    gen = indexed(events, "gen_batch_begin", "batch")
+    generated = indexed(events, "gen_batch_end", "batch")
+    batches = [need[step]["batch"] for step in (1, 2)]
+    require(
+        len(set(batches)) == 2 and set(batches) == set(submit) == set(gen) == set(generated), "invalid prefix batches"
+    )
+    for table in (starts, ends, need, ready, updates, updated, submit, gen, generated):
+        require(all(event["source"] == fit["source"] for event in table.values()), "non-driver prefix event")
+    for step, batch in zip((1, 2), batches, strict=True):
+        require(
+            starts[step]["ns"]
+            <= need[step]["ns"]
+            <= ready[step]["ns"]
+            <= updates[step]["ns"]
+            <= updated[step]["ns"]
+            <= switch["ns"]
+            and submit[batch]["ns"] <= gen[batch]["ns"] <= generated[batch]["ns"] <= ready[step]["ns"],
+            "invalid failure-prefix causal order",
+        )
+        require(
+            starts[step]["batch"] == ready[step]["batch"] == updates[step]["batch"] == updated[step]["batch"] == batch
+            and updates[step].get("version_before") == step - 1
+            and updated[step].get("version_after") == step,
+            "failure-prefix actor/batch versions are inconsistent",
+        )
+        require(
+            submit[batch]["weight_version"] == gen[batch]["weight_version"] == generated[batch]["weight_version"]
+            and submit[batch]["expected_requests"]
+            == generated[batch]["returned_samples"]
+            == ready[step]["got_samples"],
+            "failure-prefix generation/fetch evidence is inconsistent",
+        )
+    require(updated[1]["ns"] <= ends[1]["ns"] <= starts[2]["ns"], "first step did not complete before the failed step")
+    require(updated[2]["ns"] <= proposal["ns"], "failure proposal preceded its completed actor update")
+    validate_expected_sync(events, fit, [1, 2], interrupted_switch=switch)
+    analyze_sync(events)
+    analyze_requests(events, submit, clock["start_mono_ns"])
+    publications = [event for event in events if event["name"] == "sync_outer_end"]
+    require(all(event["ns"] < switch["ns"] for event in publications), "weight publication followed the failed switch")
+    return {
+        "status": "expected_failure",
+        "case_binding": binding,
+        "native_run_id": clock["run_id"],
+        "completed_steps": [1],
+        "completed_actor_updates": [1, 2],
+        "failed_step": 2,
+        "failed_transition": [world // 2, world // 2, 3 * world // 4, world // 4],
+        "fault_marker": fault["message"],
+        "completed_sync_ids": [event["sync_id"] for event in publications],
+        "scope": "Validated interrupted prefix only; process error and resource release require separate evidence",
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="run directory containing host-clock.json and source chunks")
+    parser.add_argument(
+        "--failure-prefix", type=Path, help="validate only a bound precheck-fault prefix, not a full run"
+    )
     args = parser.parse_args()
     try:
-        result = analyze(*load_run(args.directory))
+        clock, events = load_run(args.directory)
+        result = (
+            analyze_failure_prefix(clock, events, json.loads(args.failure_prefix.read_text()))
+            if args.failure_prefix is not None
+            else analyze(clock, events)
+        )
         print(json.dumps(result, allow_nan=False))
     except (OSError, ValueError, TypeError, KeyError) as exc:
         print(f"Incomplete or invalid unified trace: {exc}", file=sys.stderr)
