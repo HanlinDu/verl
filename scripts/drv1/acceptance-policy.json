@@ -7,5 +7,5 @@
   },
   "required_profiles": ["h20-8"],
   "deferred_profiles": ["h20-16", "5090-8", "5090-16"],
-  "rationale": "The maintenance goal does not wait for multi-node work. Start from the historical H20 single-node recipe; do not claim support for unvalidated hardware. Policy changes must be visible in the candidate and independently reviewed before publication."
+  "rationale": "The maintenance goal does not wait for multi-node work. Start from the historical H20 single-node recipe; do not claim support for unvalidated hardware. Policy changes must be visible in the candidate and reviewed under repository rules and explicitly recorded owner authorization before publication. Review authorization never waives technical evidence."
 }

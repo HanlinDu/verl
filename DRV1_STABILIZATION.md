@@ -6,11 +6,13 @@
 
 - 基线：`origin/v1 = 257885afe7c8cbe73a45578c2f9ce454ec7651ed`。建立工作树前已重新 fetch。
 - #9：`b5a7e30ad3453b7ac966ffa50603743ecb455789`。十个来源提交完整保留在维护分支祖先链中。
-- #5：`c09a59c428c4879a584c85451f38a4db985ef488`。错误文本、best-effort 日志、中断传播和阶段记录按该来源人工适配到 #9；没有覆盖整份 trainer，没有声称 #5 的旧 GPU 记录验收了本分支。
+- #5：`c09a59c428c4879a584c85451f38a4db985ef488`。错误文本、best-effort 日志、中断传播和阶段记录按该来源适配到 #9；没有覆盖整份 trainer，没有声称 #5 的旧 GPU 记录验收了本分支。
 - #3：`e374a391831bc064a5aa95d58e98b78287aca22c` 的工具已在本地适配；说明见 `DRV1_INTEGRATION.md`。本轮没有更新远端该 PR、修改分支保护或发布 acceptance 状态。
 - #6、自动策略和多机不属于本批必须完成的功能。旧多机分支与旧现场保持原样。
 
-当前 HEAD 仍是来源 #9；本分支的未提交修复不是一个已冻结候选。必须用运行清单中的源码哈希识别本地证据，不能把 HEAD SHA 当作这些修复的身份。
+来源 #9 的 tip 与后续维护提交必须区分；本地提交也不自动成为已冻结候选。
+历史未提交诊断必须用运行清单中的源码哈希识别，不能把当时的 HEAD SHA 当作修复的身份。
+正式验收则绑定真实 PR 的 base/head/merge tree，不把历史诊断回填为候选结果。
 
 ## 设计约定
 
@@ -145,7 +147,7 @@ bash scripts/drv1/check_contracts.sh /tmp/drv1-contracts-UNIQUE
 
 该入口明确列出所有必跑文件；缺测试文件失败，不动态跳过。输出 manifest、源码哈希、依赖版本、JUnit、原始日志、退出码与产物摘要。目录必须新建，避免覆盖旧失败证据。来源哈希只绑定此次本地工作树，不是签名，不替代 #3 的完整候选 gate。
 
-此依赖文件仅固定 dirty-tree 契约诊断的直接依赖。候选 CI 已在本地改为使用 Linux x86_64 / CPython 3.12 的 `requirements-cpu.txt` 完整哈希锁和 `verify.py cpu`，绑定候选、工具、解释器、实际包版本、collection 与 JUnit。该 CI 修改尚未在线运行，GPU 镜像与真实 Linux checkout 验收仍未完成。
+此依赖文件仅固定 dirty-tree 契约诊断的直接依赖。候选 CI 使用 Linux x86_64 / CPython 3.12 的 `requirements-cpu.txt` 完整哈希锁和 `verify.py cpu`，绑定候选、工具、解释器、实际包版本、collection 与 JUnit。线上是否通过必须核对对应候选的真实 CI 记录；GPU 环境的可重建来源和干净 Linux checkout 验收仍是单独要求。
 
 ## 验收矩阵与剩余工作
 
@@ -157,7 +159,7 @@ bash scripts/drv1/check_contracts.sh /tmp/drv1-contracts-UNIQUE
 `6c33c4cc3b72fa56e8b46ced4537766e82fea0e2c879e32d7912392dae047888`，
 证据索引名为 `remote-reconnect-18`。本文本次补充发生在该运行之后，不将新文档冒充被测快照的一部分。
 整备 PR 仍须提供接收者可访问的原始证据位置；当前未产生已验收的 commit/tree。
-这条诊断不能替代其余开启路径、checkpoint/resume、严格资源监督器的 GPU 验证或独立审查。
+这条诊断不能替代其余开启路径、checkpoint/resume、严格资源监督器的 GPU 验证或明确授权的代码审查。
 
 | 范围 | 当前状态 | 可接受证据 |
 | --- | --- | --- |
@@ -165,7 +167,7 @@ bash scripts/drv1/check_contracts.sh /tmp/drv1-contracts-UNIQUE
 | 迁移/组生命周期与真实 Ray/Gloo | 同步快照的 Linux 完整 CPU 选择已运行；干净候选门禁仍待执行 | Linux 固定环境、完整日志，不能以 AST harness 替代真实边界 |
 | 单机八卡 CUDA FSDP2 / hybrid vLLM / GPU-direct | 上述普通切换诊断通过；完整冻结候选矩阵未验收 | 下列全部场景，含适用 critic/GAE、状态核对与退出释放 |
 | 多机、其他硬件与后端 | 未验收 | 不从单机结果外推，不删除已有适用门禁来规避验收 |
-| 独立人工审查、替代 PR、合入及主线 smoke | 未完成 | 人工逐行检查、最新候选审批、实际合入 tree 与主线 smoke |
+| 代码审查、替代 PR、合入及主线 smoke | 不能由上述诊断证明 | 本次由所有者授权 AI 自审，不声称独立人工审批；仍核对最新候选、实际合入 tree 与主线 smoke |
 
 GPU 场景必须绑定同一最终候选、模型/数据、resolved config、环境与分析器：
 
@@ -189,6 +191,6 @@ GPU 场景必须绑定同一最终候选、模型/数据、resolved config、环
 - 范围：版本化 policy 提议首批仅要求 H20 单机八卡，不把旧草案的多机门槛变成本轮前置条件；未验收硬件不宣称支持。policy 与候选及证据绑定，远端保护规则未改动。
 - GPU 入口：新增 `make-plan` / `execute-case`，串联全部臂的实际启动、输入/环境观察、资源监督及正常/故障/checkpoint 组装；尚未在目标 Linux/GPU 验收，CPU 替身不能充当硬件结果。
 - 原生证据：已接入 case/candidate 绑定、脱敏的真实 driver 配置、GPU-direct 返回的状态核对事件，以及只读 `collect-trace` 导出。导出不伪造完整 case、状态 verdict 或资源释放结果。
-- B：完成组合 CPU 覆盖和真实 Linux 边界，冻结候选，再执行上述 GPU 矩阵与独立审查。
+- B：完成组合 CPU 覆盖和真实 Linux 边界，冻结候选，再执行上述 GPU 矩阵与明确授权的代码审查；本次审批方式见 `DRV1_INTEGRATION.md`。
 - 集成：准备说明来源与 AI 协助的替代 PR，再明确处置 #9/#5；不自动 approve、merge 或关闭来源 PR。合入后核对实际 tree，并从 `v1` 重跑 smoke。
 - 性能：先固定 2/6、4/4、6/2 和预写计划比较；正确性完成不等于已证明净收益。
