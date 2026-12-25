@@ -1966,6 +1966,50 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
             checksum.update(tensor.view(torch.uint8).numpy().tobytes())
         return checksum.hexdigest()
 
+    def _checkpoint_generation_input_digest(self, batch, source_batch_size):
+        """Hash actual prompt prefixes in loader order before response-dependent balancing."""
+        samples = self.config.actor_rollout_ref.rollout.n
+        if type(samples) is not int or samples <= 0 or type(source_batch_size) is not int or source_batch_size <= 0:
+            raise RuntimeError("Checkpoint prompt lineage requires positive source and sample counts")
+        tensors = batch.batch
+        names = ("prompts", "input_ids", "attention_mask", "position_ids")
+        if tensors is None or any(name not in tensors for name in names):
+            raise RuntimeError("Checkpoint prompt lineage requires complete generated prompt tensors")
+        if any(
+            not isinstance(tensors[name], torch.Tensor)
+            or tensors[name].device.type != "cpu"
+            or tensors[name].layout != torch.strided
+            for name in names
+        ):
+            raise RuntimeError("Checkpoint prompt lineage requires ordinary CPU generated tensors")
+        prompts, inputs = tensors["prompts"], tensors["input_ids"]
+        if (
+            prompts.ndim != 2
+            or inputs.ndim != 2
+            or prompts.shape[0] != source_batch_size * samples
+            or inputs.shape[0] != prompts.shape[0]
+            or prompts.shape[1] <= 0
+            or inputs.shape[1] < prompts.shape[1]
+            or prompts.dtype not in (torch.int32, torch.int64)
+            or inputs.dtype != prompts.dtype
+            or tensors["attention_mask"].shape != inputs.shape
+            or tensors["position_ids"].ndim not in (2, 3)
+            or tensors["position_ids"].shape[0] != prompts.shape[0]
+            or tensors["position_ids"].shape[-1] != inputs.shape[1]
+        ):
+            raise RuntimeError("Checkpoint generated prompt shapes or token types do not match")
+        width = prompts.shape[1]
+        if not torch.equal(prompts, inputs[:, :width]):
+            raise RuntimeError("Checkpoint prompts differ from the actual generated input prefix")
+        canonical = {}
+        for name in ("input_ids", "attention_mask", "position_ids"):
+            prefix = tensors[name][..., :width]
+            grouped = prefix.reshape(source_batch_size, samples, *prefix.shape[1:])
+            if not torch.equal(grouped, grouped[:, :1].expand_as(grouped)):
+                raise RuntimeError("Checkpoint completions disagree on their repeated prompt inputs")
+            canonical[name] = prefix[::samples]
+        return self._checkpoint_input_digest(DataProto.from_single_dict(canonical))
+
     @staticmethod
     def _dataloader_checkpoint_digest(filename):
         checksum = hashlib.sha256()
@@ -2117,8 +2161,7 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
 
         # Create the initial batch from the data loader
         batch = DataProto.from_single_dict(batch_dict)
-        if loader_checkpoint is not None:
-            loader_checkpoint["input_sha256"] = self._checkpoint_input_digest(batch)
+        source_batch_size = len(batch) if loader_checkpoint is not None else None
 
         # add uid to batch
         batch.non_tensor_batch["uid"] = np.array([str(uuid.uuid4()) for _ in range(len(batch.batch))], dtype=object)
@@ -2146,6 +2189,10 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
                 batch=batch_id,
                 weight_version=weight_version,
                 returned_samples=len(gen_batch_output),
+            )
+        if loader_checkpoint is not None:
+            loader_checkpoint["input_sha256"] = self._checkpoint_generation_input_digest(
+                gen_batch_output, source_batch_size
             )
 
         # repeat to align with repeated responses in rollout

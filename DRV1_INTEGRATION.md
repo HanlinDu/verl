@@ -349,6 +349,12 @@ python3 scripts/drv1/verify.py assemble-normal-case \
 
 checkpoint 专项必须覆盖**有下一批预取时的周期保存**，不能只用最后一步保存代替。
 新格式的 `drv1-dataloader.json` 将 `data.pt` 绑定到已消费边界，并保存实际 actor 更新数。
+loader 状态在取出该批时立即快照；输入指纹则在 AgentLoop 返回真实 prompt tokens 后、
+批次均衡重排前采集，不能在尚未分词的 `raw_prompt` 阶段提前要求 `input_ids`，
+也不以原始文本哈希替代 token 证据。
+采集器核对 `prompts` 与实际 `input_ids` 前缀一致，截取 prompt 对应的 mask/position，
+确认同一原始问题的各份采样拥有相同前缀，再归并回 loader 行序；响应内容不进入输入摘要。
+缺失、不一致或非普通 CPU 张量直接失败，不为此搬运或同步 GPU。
 验收还须关联 `dataloader_checkpoint_saved` / `dataloader_checkpoint_loaded` /
 `dataloader_batch_consumed` 与逐步 actor 更新，比较恢复后的 prompt 指纹顺序。
 至少覆盖 epoch 内、epoch 边界及后续 epoch；加载记录本身不是数据连续性通过结论。

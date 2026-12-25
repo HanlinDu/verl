@@ -205,8 +205,10 @@ def _load_methods():
 
 
 def _load_checkpoint_methods():
-    """Run real checkpoint hooks with TorchData, without importing Ray or GPU workers."""
+    """Run real checkpoint and data-protocol hooks without constructing GPU workers."""
     import torch
+
+    from verl import DataProto
 
     base_source = ROOT / "verl/trainer/ppo/ray_trainer.py"
     base_tree = ast.parse(base_source.read_text())
@@ -222,6 +224,7 @@ def _load_checkpoint_methods():
     names = base_names | {
         "_track_consumed_dataloader",
         "_checkpoint_input_digest",
+        "_checkpoint_generation_input_digest",
         "_dataloader_checkpoint_digest",
         "_create_continuous_iterator",
     }
@@ -242,6 +245,7 @@ def _load_checkpoint_methods():
     )
     namespace = {
         "torch": torch,
+        "DataProto": DataProto,
         "os": os,
         "json": json,
         "hashlib": hashlib,
@@ -813,6 +817,9 @@ def _checkpoint_driver(total_steps=6):
     driver.train_dataloader = _CursorLoader(_make_batches(7))
     driver._create_continuous_iterator = lambda: ((0, batch) for batch in driver.train_dataloader)
     driver._checkpoint_input_digest = lambda batch: hashlib.sha256(json.dumps(batch.rows).encode()).hexdigest()
+    driver._checkpoint_generation_input_digest = lambda batch, source_batch_size: hashlib.sha256(
+        json.dumps(batch.rows[:: driver.config.actor_rollout_ref.rollout.n]).encode()
+    ).hexdigest()
     driver._dataloader_checkpoint_digest = checkpoint_class._dataloader_checkpoint_digest
     driver._save_dataloader_checkpoint = _bound(checkpoint_class._save_dataloader_checkpoint, driver)
     driver._load_dataloader_checkpoint = _bound(checkpoint_class._load_dataloader_checkpoint, driver)
@@ -1077,6 +1084,208 @@ def test_prompt_fingerprint_covers_order_shape_dtype_and_optional_masks():
     assert checkpoint_class._checkpoint_input_digest(base) == digest
     with pytest.raises(RuntimeError, match="input_ids"):
         checkpoint_class._checkpoint_input_digest(SimpleNamespace(batch={}))
+
+
+def _tokenized_generation(samples=2):
+    import torch
+
+    from verl import DataProto
+
+    rows = 2 * samples
+    prompts = torch.tensor([[1, 2], [3, 4]], dtype=torch.int64).repeat_interleave(samples, dim=0)
+    responses = torch.arange(11, 11 + rows).reshape(rows, 1)
+    return DataProto.from_single_dict(
+        {
+            "prompts": prompts,
+            "responses": responses,
+            "input_ids": torch.cat([prompts, responses], dim=1),
+            "attention_mask": torch.ones(rows, 3, dtype=torch.int64),
+            "position_ids": torch.arange(3).repeat(rows, 1),
+            "response_mask": torch.ones_like(responses),
+        }
+    )
+
+
+def test_checkpoint_lineage_uses_generated_prompt_tokens_before_balancing(monkeypatch):
+    import numpy as np
+    import torch
+
+    from verl import DataProto
+
+    driver_methods = _load_methods()
+    checkpoint_class = _load_checkpoint_methods()
+    namespace = driver_methods["_async_gen_next_batch"].__globals__
+    monkeypatch.setitem(namespace, "DataProto", DataProto)
+    monkeypatch.setitem(namespace, "np", np)
+    monkeypatch.setitem(namespace, "torch", torch)
+    loader_state = {"cursor": 2}
+    prompts = np.empty(2, dtype=object)
+    prompts[0] = [{"role": "user", "content": "first"}]
+    prompts[1] = [{"role": "user", "content": "second"}]
+    original = {"sample_index": torch.arange(2), "raw_prompt": prompts}
+    driver = SimpleNamespace(
+        config=_Cfg(
+            data=_Cfg(train_batch_size=2),
+            actor_rollout_ref=_Cfg(rollout=_Cfg(n=2)),
+            trainer=_Cfg(balance_batch=True),
+        ),
+        global_steps=1,
+        _trace=None,
+        train_dataloader=SimpleNamespace(state_dict=lambda: loader_state),
+    )
+    driver._track_consumed_dataloader = lambda: True
+    driver._checkpoint_input_digest = checkpoint_class._checkpoint_input_digest
+    generated_digest = getattr(checkpoint_class, "_checkpoint_generation_input_digest", None)
+    driver._checkpoint_generation_input_digest = (
+        _bound(generated_digest, driver) if generated_digest is not None else None
+    )
+    driver._get_gen_batch = lambda batch: batch
+    driver._balance_batch = lambda batch, metrics: batch.reorder(torch.arange(len(batch) - 1, -1, -1))
+    driver._finish_rollout_batch = _bound(driver_methods["_finish_rollout_batch"], driver)
+    generated_inputs = []
+
+    async def generate(batch):
+        assert "input_ids" not in batch.batch
+        assert [prompt[0]["content"] for prompt in batch.non_tensor_batch["raw_prompt"]] == [
+            "first",
+            "first",
+            "second",
+            "second",
+        ]
+        generated_inputs.append(len(batch))
+        loader_state["cursor"] = 4
+        return _tokenized_generation()
+
+    driver.async_rollout_manager = SimpleNamespace(generate_sequences=generate)
+    result = asyncio.run(
+        driver_methods["_async_gen_next_batch"](driver, iter([(0, original)]), batch_id=1, weight_version=0)
+    )
+    batch = result[3]
+    snapshot = batch.meta_info["_drv1_loader_checkpoint"]
+    expected = DataProto.from_single_dict(
+        {
+            "input_ids": torch.tensor([[1, 2], [3, 4]], dtype=torch.int64),
+            "attention_mask": torch.ones(2, 2, dtype=torch.int64),
+            "position_ids": torch.arange(2).repeat(2, 1),
+        }
+    )
+    assert generated_inputs == [4]
+    assert snapshot["state"] == {"cursor": 2}
+    assert snapshot["input_sha256"] == checkpoint_class._checkpoint_input_digest(expected)
+    assert batch.batch["prompts"].tolist() == [[3, 4], [3, 4], [1, 2], [1, 2]]
+
+
+@pytest.mark.parametrize("samples", [1, 2, 4])
+def test_checkpoint_prompt_digest_excludes_responses_but_includes_prompt_masks_and_positions(samples):
+    import torch
+
+    trainer = _load_checkpoint_methods()()
+    trainer.config = _Cfg(actor_rollout_ref=_Cfg(rollout=_Cfg(n=samples)))
+    original = _tokenized_generation(samples)
+    expected = trainer._checkpoint_generation_input_digest(original, 2)
+    canonical = SimpleNamespace(
+        batch={
+            "input_ids": torch.tensor([[1, 2], [3, 4]], dtype=torch.int64),
+            "attention_mask": torch.ones(2, 2, dtype=torch.int64),
+            "position_ids": torch.arange(2).repeat(2, 1),
+        }
+    )
+    assert expected == trainer._checkpoint_input_digest(canonical)
+    changed_response = _tokenized_generation(samples)
+    changed_response.batch["responses"].add_(50)
+    changed_response.batch["input_ids"][:, 2:].add_(50)
+    changed_response.batch["attention_mask"][:, 2:] = 0
+    changed_response.batch["position_ids"][:, 2:] = 99
+    assert trainer._checkpoint_generation_input_digest(changed_response, 2) == expected
+    for name in ("input_ids", "attention_mask", "position_ids"):
+        changed_prompt = _tokenized_generation(samples)
+        changed_prompt.batch[name][:samples, 0] += 1
+        if name == "input_ids":
+            changed_prompt.batch["prompts"][:samples, 0] += 1
+        assert trainer._checkpoint_generation_input_digest(changed_prompt, 2) != expected
+    multimodal = _tokenized_generation(samples)
+    positions = torch.arange(3).reshape(1, 1, 3).repeat(2 * samples, 3, 1)
+    positions[:, 1] += 10
+    positions[:, 2] += 20
+    multimodal.batch["position_ids"] = positions
+    expected_multimodal = SimpleNamespace(
+        batch={
+            "input_ids": original.batch["prompts"][::samples],
+            "attention_mask": original.batch["attention_mask"][::samples, :2],
+            "position_ids": positions[::samples, :, :2],
+        }
+    )
+    assert trainer._checkpoint_generation_input_digest(multimodal, 2) == trainer._checkpoint_input_digest(
+        expected_multimodal
+    )
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing_prompts",
+        "missing_input_ids",
+        "missing_attention_mask",
+        "missing_position_ids",
+        "non_cpu_prompts",
+        "non_cpu_input_ids",
+        "non_cpu_attention_mask",
+        "non_cpu_position_ids",
+        "sparse",
+        "floating_tokens",
+        "prefix_mismatch",
+        "repeat_tokens",
+        "repeat_masks",
+        "repeat_positions",
+        "short_mask",
+        "short_positions",
+        "wrong_position_rank",
+        "wrong_source_count",
+        "zero_samples",
+        "boolean_samples",
+    ],
+)
+def test_checkpoint_generated_lineage_rejects_invalid_or_inconsistent_actual_inputs(fault):
+    import torch
+
+    trainer = _load_checkpoint_methods()()
+    trainer.config = _Cfg(actor_rollout_ref=_Cfg(rollout=_Cfg(n=2)))
+    fields = dict(_tokenized_generation().batch.items())
+    source_count = 2
+    if fault.startswith("missing_"):
+        del fields[fault.removeprefix("missing_")]
+    elif fault.startswith("non_cpu_"):
+        name = fault.removeprefix("non_cpu_")
+        fields[name] = torch.empty_like(fields[name], device="meta")
+    elif fault == "sparse":
+        fields["prompts"] = fields["prompts"].to_sparse()
+    elif fault == "floating_tokens":
+        fields["prompts"] = fields["prompts"].float()
+        fields["input_ids"] = fields["input_ids"].float()
+    elif fault == "prefix_mismatch":
+        fields["input_ids"][:2, 0] += 1
+    elif fault == "repeat_tokens":
+        fields["prompts"][1, 0] += 1
+        fields["input_ids"][1, 0] += 1
+    elif fault == "repeat_masks":
+        fields["attention_mask"][1, 0] = 0
+    elif fault == "repeat_positions":
+        fields["position_ids"][1, 0] += 1
+    elif fault == "short_mask":
+        fields["attention_mask"] = fields["attention_mask"][:, :1]
+    elif fault == "short_positions":
+        fields["position_ids"] = fields["position_ids"][:, :1]
+    elif fault == "wrong_position_rank":
+        fields["position_ids"] = fields["position_ids"].unsqueeze(0)
+    elif fault == "wrong_source_count":
+        source_count = 3
+    else:
+        trainer.config.actor_rollout_ref.rollout.n = 0 if fault == "zero_samples" else True
+        if fault == "boolean_samples":
+            source_count = 4
+    message = "ordinary CPU" if fault.startswith("non_cpu_") or fault == "sparse" else "Checkpoint"
+    with pytest.raises(RuntimeError, match=message):
+        trainer._checkpoint_generation_input_digest(SimpleNamespace(batch=fields), source_count)
 
 
 @pytest.mark.parametrize("fault", ["missing_boundary", "metadata_write"])
