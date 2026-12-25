@@ -407,6 +407,9 @@ python3 scripts/drv1/verify.py collect-checkpoint-resume \
 它要求两个不同 native run、control 六次与 resume 三次实际更新、
 正确的起始 actor 版本、两阶段切换后的训练，以及第 4–6 步 prompt 指纹和 epoch 一致。
 保存/加载事件必须对应同一 `data.pt` 和已消费边界。
+两阶段的 `actor_rollout_ref.rollout.n_gpus_per_node` 必须是整数并与
+`rollout.n_gpus_per_node` 一致；只有先验证该别名和已声明的初始拓扑后，比较器才归一化这项差异。
+温度、TP 大小、dtype 等其他 rollout 设置仍须一致，不忽略整个 rollout 配置。
 六个 actor rank 都须有 model/optimizer/lr_scheduler/RNG 的完整本地状态签名；
 加载记录必须来自 resume 配置捕获的目录并绑定 resume run ID。
 每阶段分别要求真实退出 0、无遗留后代/compute PID、显存回归基线，并核对物理 GPU 位置。

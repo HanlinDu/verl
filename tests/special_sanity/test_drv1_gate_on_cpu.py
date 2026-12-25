@@ -328,6 +328,7 @@ def gpu_fixture(evidence):
         set_nested(config["hydra"], "rollout.nnodes", 2)
         set_nested(config["hydra"], "trainer.n_gpus_per_node", 2 if config["startup_fused"] else 4)
         set_nested(config["hydra"], "rollout.n_gpus_per_node", 6 if config["startup_fused"] else 4)
+        set_nested(config["hydra"], "actor_rollout_ref.rollout.n_gpus_per_node", 6 if config["startup_fused"] else 4)
         set_nested(config["hydra"], "trainer.unified_trace.enable", True)
         set_nested(config["hydra"], "actor_rollout_ref.model.path", "synthetic-model-not-downloaded")
         set_nested(config["hydra"], "actor_rollout_ref.actor.strategy", "fsdp2")
@@ -475,6 +476,7 @@ def gpu_fixture(evidence):
                 full = copy.deepcopy(config["hydra"])
                 full["trainer"].update(overrides["trainer"])
                 full["rollout"].update(overrides["rollout"])
+                set_nested(full, "actor_rollout_ref.rollout.n_gpus_per_node", full["rollout"]["n_gpus_per_node"])
                 raw[phase]["config"]["configuration"] = full
             config["hydra"] = raw["control"]["config"]["configuration"]
             config["environment"] = raw["control"]["config"]["environment"]
@@ -896,7 +898,10 @@ def synthetic_checkpoint_evidence(binding):
                 "resume_from_path": None if phase == "control" else directory,
             },
             "rollout": {"nnodes": nodes, "n_gpus_per_node": 8 - initial},
-            "actor_rollout_ref": {"actor": {"strategy": "fsdp2"}},
+            "actor_rollout_ref": {
+                "actor": {"strategy": "fsdp2"},
+                "rollout": {"n_gpus_per_node": 8 - initial},
+            },
             "algorithm": {"adv_estimator": "grpo"},
             "data": {"train_files": "/synthetic/shared/train.parquet", "train_batch_size": 24},
         }
@@ -1122,6 +1127,58 @@ def test_checkpoint_evidence_requires_control_and_resume_as_separate_executions(
     assert result["verified_ranks"] == list(range(6))
     assert [item["step"] for item in result["prompt_sequence"]] == [4, 5, 6]
     assert result["verified_components"] == ["lr_scheduler", "model", "optimizer", "rng"]
+
+
+def test_checkpoint_declared_topology_change_includes_resolved_rollout_alias(evidence):
+    candidate, _report, _directory = evidence
+    binding = {"candidate": candidate, "run_id": "d" * 32, "case": "checkpoint-resume", "profile": "h20-8"}
+    raw = synthetic_checkpoint_evidence(binding)
+    for phase, count in (("control", 4), ("resume", 2)):
+        set_nested(raw[phase]["config"]["configuration"], "actor_rollout_ref.rollout.n_gpus_per_node", count)
+    result = verify.checkpoint_resume_observations(raw, binding)
+    assert result["verified_ranks"] == list(range(6))
+    assert [entry["step"] for entry in result["prompt_sequence"]] == [4, 5, 6]
+
+
+def test_checkpoint_equal_but_incorrect_rollout_aliases_are_rejected(evidence):
+    candidate, _report, _directory = evidence
+    binding = {"candidate": candidate, "run_id": "d" * 32, "case": "checkpoint-resume", "profile": "h20-8"}
+    raw = synthetic_checkpoint_evidence(binding)
+    for phase in ("control", "resume"):
+        set_nested(raw[phase]["config"]["configuration"], "actor_rollout_ref.rollout.n_gpus_per_node", 3)
+    with pytest.raises(ValueError, match="rollout topology aliases"):
+        verify.checkpoint_resume_observations(raw, binding)
+
+
+@pytest.mark.parametrize("phase", ["control", "resume"])
+@pytest.mark.parametrize("fault", ["missing", "null", "boolean", "float", "string", "wrong_count"])
+def test_checkpoint_rollout_alias_is_validated_before_topology_normalization(evidence, phase, fault):
+    candidate, _report, _directory = evidence
+    binding = {"candidate": candidate, "run_id": "d" * 32, "case": "checkpoint-resume", "profile": "h20-8"}
+    raw = synthetic_checkpoint_evidence(binding)
+    config = raw[phase]["config"]["configuration"]
+    if fault == "missing":
+        del config["actor_rollout_ref"]["rollout"]["n_gpus_per_node"]
+    else:
+        count = config["rollout"]["n_gpus_per_node"]
+        value = {"null": None, "boolean": True, "float": float(count), "string": str(count), "wrong_count": 3}[fault]
+        config["actor_rollout_ref"]["rollout"]["n_gpus_per_node"] = value
+    with pytest.raises(ValueError, match="rollout topology aliases"):
+        verify.checkpoint_resume_observations(raw, binding)
+
+
+@pytest.mark.parametrize(
+    "key,control,resume",
+    [("temperature", 0.7, 0.8), ("tensor_model_parallel_size", 2, 1), ("dtype", "bfloat16", "float16")],
+)
+def test_checkpoint_topology_alias_does_not_exempt_other_rollout_settings(evidence, key, control, resume):
+    candidate, _report, _directory = evidence
+    binding = {"candidate": candidate, "run_id": "d" * 32, "case": "checkpoint-resume", "profile": "h20-8"}
+    raw = synthetic_checkpoint_evidence(binding)
+    raw["control"]["config"]["configuration"]["actor_rollout_ref"]["rollout"][key] = control
+    raw["resume"]["config"]["configuration"]["actor_rollout_ref"]["rollout"][key] = resume
+    with pytest.raises(ValueError, match="undeclared model/data/training"):
+        verify.checkpoint_resume_observations(raw, binding)
 
 
 @pytest.mark.parametrize(
@@ -4307,6 +4364,7 @@ def test_checkpoint_case_assembly_produces_a_complete_bound_case_without_review(
         set_nested(hydra, "actor_rollout_ref.rollout.checkpoint_engine.record_weight_sync", True)
         set_nested(hydra, "algorithm.adv_estimator", "grpo")
         set_nested(hydra, "trainer.n_gpus_per_node", actor_size)
+        set_nested(hydra, "actor_rollout_ref.rollout.n_gpus_per_node", 8 - actor_size)
         raw[phase]["config"]["configuration"] = hydra
         for device in raw[phase]["resources"]["gpus"]:
             device["host"] = "synthetic-host"

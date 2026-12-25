@@ -2605,6 +2605,9 @@ def checkpoint_resume_observations(raw, binding):
         if config.get("case_binding") != phase_binding or not isinstance(config.get("environment"), dict):
             raise ValueError("Checkpoint phase configuration is unbound or missing")
         hydra = config["configuration"]
+        rollout_alias = config_value(hydra, "actor_rollout_ref.rollout.n_gpus_per_node")
+        if type(rollout_alias) is not int or rollout_alias != config_value(hydra, "rollout.n_gpus_per_node"):
+            raise ValueError("Checkpoint rollout topology aliases are missing or inconsistent")
         if (
             config_value(hydra, "trainer.total_training_steps") != 6
             or config_value(hydra, "trainer.critic_warmup") != 0
@@ -2713,6 +2716,7 @@ def checkpoint_resume_observations(raw, binding):
         for path in (
             "trainer.n_gpus_per_node",
             "rollout.n_gpus_per_node",
+            "actor_rollout_ref.rollout.n_gpus_per_node",
             "trainer.save_freq",
             "trainer.resume_mode",
             "trainer.resume_from_path",
