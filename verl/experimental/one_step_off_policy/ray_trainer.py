@@ -2236,9 +2236,21 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
                 try:
                     await manager.close(reason="training_error")
                 except BaseException as cleanup_error:
-                    if hasattr(error, "add_note"):
-                        error.add_note(f"Checkpoint group cleanup also failed: {cleanup_error!r}")
-                    logger.exception("Checkpoint group cleanup failed while stopping training")
+                    try:
+                        cleanup_detail = repr(cleanup_error)
+                    except BaseException:
+                        cleanup_detail = type(cleanup_error).__name__
+                    try:
+                        error.add_note(f"Checkpoint group cleanup also failed: {cleanup_detail}")
+                    except BaseException:
+                        pass
+                    try:
+                        logger.exception("Checkpoint group cleanup failed while stopping training")
+                    except BaseException as logging_error:
+                        try:
+                            error.add_note(f"Checkpoint cleanup logging also failed: {type(logging_error).__name__}")
+                        except BaseException:
+                            pass
             raise
         else:
             manager = getattr(self, "checkpoint_manager", None)

@@ -134,6 +134,55 @@ def test_fit_owns_release_and_never_masks_training_failure(failure):
     assert state["reason"] == ("training_error" if failure in ("training", "both") else "training_exit")
 
 
+@pytest.mark.parametrize("training_error_type", [RuntimeError, KeyboardInterrupt, asyncio.CancelledError])
+@pytest.mark.parametrize("logging_error_type", [OSError, KeyboardInterrupt])
+@pytest.mark.parametrize("unprintable_cleanup", [False, True])
+def test_fit_preserves_primary_failure_when_cleanup_diagnostics_also_fail(
+    training_error_type, logging_error_type, unprintable_cleanup
+):
+    records = []
+
+    class FailingHandler(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+            raise logging_error_type("cleanup logger failed")
+
+    class UnprintableCleanupError(RuntimeError):
+        def __repr__(self):
+            raise OSError("cleanup repr failed")
+
+    diagnostic_logger = logging.Logger("drv1-failing-cleanup-handler", level=logging.ERROR)
+    diagnostic_logger.addHandler(FailingHandler())
+    diagnostic_logger.propagate = False
+    cls = _methods(TRAINER, "OneStepOffRayTrainer", {"fit"}, logger=diagnostic_logger)
+    trainer = cls()
+    trainer._checkpoint_sync_active = True
+    training_error = training_error_type("training failed")
+    cleanup_error = UnprintableCleanupError("release failed") if unprintable_cleanup else RuntimeError("release failed")
+    releases = []
+
+    async def run():
+        raise training_error
+
+    async def close(reason):
+        releases.append(reason)
+        raise cleanup_error
+
+    trainer._fit_impl = run
+    trainer.checkpoint_manager = SimpleNamespace(close=close)
+    with pytest.raises(BaseException) as caught:
+        asyncio.run(trainer.fit())
+    assert caught.value is training_error
+    assert releases == ["training_error"]
+    assert len(records) == 1
+    detail = "UnprintableCleanupError" if unprintable_cleanup else "release failed"
+    assert any(detail in note for note in training_error.__notes__)
+    assert any(
+        "cleanup logging also failed" in note and logging_error_type.__name__ in note
+        for note in training_error.__notes__
+    )
+
+
 def test_failed_group_release_prevents_service_retirement():
     cls = _methods(TRAINER, "OneStepOffRayTrainer", {"_destroy_dynamic_resize_runtime", "_reuse_agent_loop_workers"})
     trainer = cls()
