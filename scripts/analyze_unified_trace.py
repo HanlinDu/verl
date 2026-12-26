@@ -300,7 +300,7 @@ def analyze_failure_prefix(clock, events, fault):
     switch = one([event for event in events if event["name"] == "resize_switch_begin"], "failed resize attempt")
     proposal = one([event for event in events if event["name"] == "resize_proposal"], "failed resize proposal")
     require(
-        [item["step"] for item in fit["scheduled_proposals"] if item["step"] <= 2] == [2]
+        [item["step"] for item in fit["scheduled_proposals"] if 1 <= item["step"] <= 2] == [2]
         and proposal.get("source") == fit["source"]
         and proposal.get("step") == 2
         and proposal.get("decision") == "accepted"

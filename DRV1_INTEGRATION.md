@@ -444,6 +444,10 @@ case 主体报告 control 的六步；`phase_executed_updates` 明确记录 cont
 
 #### 组装受控故障 case
 
+故障前缀只核对其第 1–2 步训练窗口内的调度提案；计划中的 `step=-1`
+是训练前初始分配，不是一次训练期切换。窗口内仍必须只有第 2 步的唯一提案，
+并与实际 accepted 提案、切换开始及故障时间戳对应；不能借初始化标记掩盖额外或缺失的切换。
+
 `assemble-failure-case` 仅组装 H20 单机八卡的原生故障产物，不会启动故障训练。
 上层执行器须在本候选绑定的 `failure-cleanup` 臂中，配置
 `DRV1_RESIZE_FAULT_JSON` 的 `scope=candidate`、本次 `run_id`、`rank=0`、

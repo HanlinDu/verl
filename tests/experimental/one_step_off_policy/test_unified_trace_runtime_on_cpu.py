@@ -698,7 +698,7 @@ def _events(driver):
 def _precheck_failure_events():
     """Actual driver control flow with an explicitly synthetic worker fault."""
     driver, _observed = _install_driver(_load_methods(), total_steps=6, defer_steps=(2,))
-    driver._normalize_dynamic_resize_schedule = lambda: [{"step": 2}, {"step": 4}]
+    driver._normalize_dynamic_resize_schedule = lambda: [{"step": -1}, {"step": 2}, {"step": 4}]
     binding = {
         "case": "failure-cleanup",
         "profile": "h20-8",
@@ -755,6 +755,7 @@ def _precheck_failure_events():
 
 def test_failure_prefix_does_not_fabricate_a_successful_training_tail():
     clock, events, receipt = _precheck_failure_events()
+    assert [item["step"] for item in _named(events, "fit_begin")[0]["scheduled_proposals"]] == [-1, 2, 4]
     result = audit.analyze_failure_prefix(clock, events, receipt)
     assert result["status"] == "expected_failure"
     assert result["completed_steps"] == [1]
@@ -762,6 +763,14 @@ def test_failure_prefix_does_not_fabricate_a_successful_training_tail():
     assert len(result["completed_sync_ids"]) == 3
     with pytest.raises(ValueError, match="training_complete"):
         audit.analyze(clock, events)
+
+
+@pytest.mark.parametrize("steps", [[-1, 1, 2, 4], [-1, 2, 2, 4], [-1, 4]])
+def test_failure_prefix_still_requires_the_first_unique_training_proposal(steps):
+    clock, events, receipt = _precheck_failure_events()
+    _named(events, "fit_begin")[0]["scheduled_proposals"] = [{"step": step, "action": "resize"} for step in steps]
+    with pytest.raises(ValueError, match="first scheduled proposal"):
+        audit.analyze_failure_prefix(clock, events, receipt)
 
 
 @pytest.mark.parametrize(
