@@ -128,7 +128,8 @@ def test_checkpoint_restore_always_loads_the_full_actor_state():
     trainer.critic_wg.load_checkpoint.assert_called_once_with("checkpoint/critic", del_local_after_load=False)
 
 
-def test_gpu_direct_hard_switch_moves_state_without_a_checkpoint_round_trip():
+@pytest.mark.parametrize("early,warmup,published", [(False, 0, 2), (True, 0, 1), (True, 2, 0)])
+def test_gpu_direct_hard_switch_moves_state_without_a_checkpoint_round_trip(early, warmup, published):
     """GPU-direct keeps the training state on the devices: nothing is saved, staged or loaded.
 
     The previous topology stays active until the rollout weights are synchronised; the shard-to-shard
@@ -142,16 +143,19 @@ def test_gpu_direct_hard_switch_moves_state_without_a_checkpoint_round_trip():
     cls = _load_methods(
         TRAINER,
         "OneStepOffRayTrainer",
-        {"_apply_dynamic_resize_hard_switch"},
+        {"_apply_dynamic_resize_hard_switch", "_apply_dynamic_resize_hard_switch_impl"},
         Any=Any,
         time=time,
         marked_timer=marked_timer,
+        resize_trace_span=marked_timer,
         dynamic_resize_shared_pool_enabled=lambda config: True,
     )
     trainer = cls()
-    trainer.config = None
+    trainer.config = SimpleNamespace(trainer=SimpleNamespace(critic_warmup=warmup))
     trainer.timing_raw = {}
     trainer.global_steps = 2
+    trainer._trace_actor_version = max(0, trainer.global_steps - max(1, warmup) + int(not early))
+    trainer._resize_trace_config = SimpleNamespace(enabled=False)
     trainer.hybrid_engine = True
     trainer._resize_controller = None
     trainer._active_dynamic_resize_topology = {"actor_size": 4, "rollout_size": 4}
@@ -177,17 +181,21 @@ def test_gpu_direct_hard_switch_moves_state_without_a_checkpoint_round_trip():
         trainer._latest_gpu_direct_resize_metrics = {"resize/gpu_direct_status": "moved"}
         trainer._latest_rollout_rebuild_metrics = {"resize/rollout_replicas_kept": 1.0}
 
-    async def update_weights(step):
+    async def update_weights(step, *, weight_version, trainer_step):
+        assert weight_version == trainer._trace_actor_version
+        assert trainer_step == trainer.global_steps
         events.append(("update_weights", step, dict(trainer._active_dynamic_resize_topology)))
 
     trainer._destroy_dynamic_resize_runtime = destroy
     trainer._rebuild_hybrid_dynamic_resize_runtime = rebuild
     trainer.checkpoint_manager = SimpleNamespace(update_weights=update_weights)
 
-    metrics = asyncio.run(trainer._apply_dynamic_resize_hard_switch(item={}, required_action="expand"))
+    metrics = asyncio.run(
+        trainer._apply_dynamic_resize_hard_switch(item={}, required_action="expand", before_update=early)
+    )
 
     previous = {"actor_size": 4, "rollout_size": 4}
-    assert events == [("destroy", 6, previous), ("rebuild", 6, 2, previous), ("update_weights", 2, previous)]
+    assert events == [("destroy", 6, previous), ("rebuild", 6, 2, previous), ("update_weights", published, previous)]
     assert trainer._active_dynamic_resize_topology == {"actor_size": 6, "rollout_size": 2}
     for name in checkpoint_round_trip:
         getattr(trainer, name).assert_not_called()
@@ -195,6 +203,80 @@ def test_gpu_direct_hard_switch_moves_state_without_a_checkpoint_round_trip():
     assert metrics["resize/gpu_direct_status"] == "moved"
     assert metrics["resize/rollout_replicas_kept"] == 1.0
     assert (metrics["resize/active_actor_size"], metrics["resize/active_rollout_size"]) == (6.0, 2.0)
+
+
+@pytest.mark.parametrize("role", ["actor", "critic"])
+@pytest.mark.parametrize("verified", [0, 1])
+def test_state_trace_uses_actual_transfer_results(role, verified):
+    method = f"_resize_{role}_runtime_gpu_direct"
+    trainer_type = _load_methods(
+        TRAINER, "OneStepOffRayTrainer", {method}, Any=Any, logger=SimpleNamespace(info=Mock(), debug=Mock())
+    )
+    trainer = trainer_type()
+    trainer.global_steps = 2
+    trainer._host_staging_config = SimpleNamespace(gpu_direct_low_memory=False)
+    trainer._active_actor_ranks = lambda: [0, 1]
+    results = [
+        {
+            "status": "member",
+            "rank": rank,
+            "tensor_count": 12,
+            "optimizer_tensor_count": 24,
+            "verified": verified,
+            "verified_scalar_count": 9,
+            "transfer_seconds": 0.1,
+        }
+        for rank in range(3)
+    ]
+    remote = Mock(return_value=results)
+    if role == "actor":
+        trainer._physical_actor_rollout_wg = SimpleNamespace(resize_actor_runtime=remote)
+    else:
+        trainer._physical_critic_wg = SimpleNamespace(resize_runtime=remote)
+    events = []
+    trainer._trace = SimpleNamespace(mark=lambda name, **fields: events.append({"name": name, **fields}))
+    metrics = getattr(trainer, method)([0, 1, 2])
+    assert remote.call_count == 1
+    assert events == [
+        {
+            "name": "resize_state_check",
+            "step": 2,
+            "role": role,
+            "old_ranks": [0, 1],
+            "new_ranks": [0, 1, 2],
+            "verified": verified,
+            "verified_scalar_count": 9,
+            "tensor_count": 12,
+            "optimizer_tensor_count": 24,
+        }
+    ]
+    key = "resize/gpu_direct_verified" if role == "actor" else "resize/gpu_direct_critic_verified"
+    assert metrics[key] == verified
+    assert metrics[key + "_scalar_count"] == 9
+
+
+def test_critic_trace_does_not_hide_inconsistent_tensor_counts():
+    trainer_type = _load_methods(
+        TRAINER,
+        "OneStepOffRayTrainer",
+        {"_resize_critic_runtime_gpu_direct"},
+        Any=Any,
+        logger=SimpleNamespace(info=Mock(), debug=Mock()),
+    )
+    trainer = trainer_type()
+    trainer._host_staging_config = SimpleNamespace(gpu_direct_low_memory=False)
+    trainer._active_actor_ranks = lambda: [0]
+    trainer._physical_critic_wg = SimpleNamespace(
+        resize_runtime=lambda *_args, **_kwargs: [
+            {"status": "member", "tensor_count": 1},
+            {"status": "member", "tensor_count": 2},
+        ]
+    )
+    trace = Mock()
+    trainer._trace = trace
+    with pytest.raises(RuntimeError, match="inconsistent tensor counts"):
+        trainer._resize_critic_runtime_gpu_direct([0, 1])
+    trace.mark.assert_not_called()
 
 
 def test_replicated_restore_uses_checkpoint_extra_without_touching_optimizer(tmp_path, monkeypatch):
@@ -233,7 +315,12 @@ def test_replicated_restore_uses_checkpoint_extra_without_touching_optimizer(tmp
 
 
 def test_quiesce_failure_stops_before_workers_are_destroyed():
-    cls = _load_methods(TRAINER, "OneStepOffRayTrainer", {"_destroy_dynamic_resize_runtime"})
+    cls = _load_methods(
+        TRAINER,
+        "OneStepOffRayTrainer",
+        {"_destroy_dynamic_resize_runtime", "_reuse_agent_loop_workers"},
+        OmegaConf=OmegaConf,
+    )
     trainer = cls()
     trainer.checkpoint_manager = SimpleNamespace(
         abort_replicas=AsyncMock(side_effect=RuntimeError("inflight rollout")), sleep_replicas=AsyncMock()

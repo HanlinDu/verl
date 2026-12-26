@@ -37,6 +37,7 @@ from packaging import version as vs
 from torch.distributed.device_mesh import DeviceMesh
 
 from verl import DataProto
+from verl.checkpoint_engine.weight_sync import _validate_context
 from verl.third_party.vllm import VLLM_SLEEP_LEVEL, get_version
 from verl.utils.device import get_device_id, is_support_ipc
 from verl.workers.config import HFModelConfig, RolloutConfig
@@ -105,6 +106,8 @@ class ServerAdapter(BaseRollout):
     vLLM server adapter used in native async mode, serve as a client to request vLLM server
     to resume/release/update weights and kv_cache.
     """
+
+    supports_weight_sync_observation = True
 
     def __init__(
         self,
@@ -266,11 +269,18 @@ class ServerAdapter(BaseRollout):
     ):
         """Update model weights via CUDA IPC (fallback to shared memory if IPC not supported) to inference workers."""
         start_time = time.time()
+        weight_sync_context = kwargs.get("weight_sync_context")
+        weight_sync_skip_observation = kwargs.pop("weight_sync_skip_observation", False)
+        if weight_sync_context is not None:
+            _validate_context(weight_sync_context, global_steps)
 
+        rpc_kwargs = {**kwargs, "use_shm": self.use_shm}
+        if weight_sync_skip_observation:
+            rpc_kwargs["weight_sync_skip_observation"] = True
         future = await self._execute_method(
             "update_weights_from_ipc",
             non_block=True,
-            kwargs={**kwargs, "use_shm": self.use_shm},
+            kwargs=rpc_kwargs,
         )
 
         bucket_size_mb = self.config.checkpoint_engine.update_weights_bucket_megabytes
@@ -288,11 +298,14 @@ class ServerAdapter(BaseRollout):
         if future is not None:
             await future
 
-        # reset caches after updating weights
         if self._has_server:
             await self.server_handle.clear_kv_cache.remote()
             if global_steps is not None:
                 await self.server_handle.set_global_steps.remote(global_steps)
+        if not weight_sync_skip_observation and weight_sync_context is not None and future is not None:
+            # The existing collective RPC has now completed on every inference
+            # worker, including post-load transforms. Keep the legacy label above.
+            self.weight_version = weight_sync_context["weight_version"]
 
         if self.replica_rank == 0 and self.rollout_rank == 0:
             logger.info(f"update_weights done, time cost: {time.time() - start_time:.2f}s")

@@ -120,6 +120,10 @@ trainer:
 
   # Total training steps (can be set explicitly or derived from epochs)
   total_training_steps: null
+  # Unified monotonic-clock tracing. Disabled by default; when enabled a driver
+  # clock file and per-source event chunks are written under default_local_dir.
+  unified_trace:
+    enable: False
 
   # Project name for experiment tracking (e.g., wandb)
   project_name: verl_examples

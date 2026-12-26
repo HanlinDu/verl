@@ -67,7 +67,7 @@ export DATA_SOURCE="${DATA_SOURCE:-openai/gsm8k}"
 
 # Convert simple GSM8K parquet files (answer/prompt/completion) into verl RLHF format.
 # If the input already has data_source, prompt chat messages, and reward_model, it is copied through unchanged.
-eval "$(python3 - <<'PY_CONVERT'
+PREPARED_DATA_ENV=$(python3 - <<'PY_CONVERT'
 import os
 import shlex
 from pathlib import Path
@@ -115,7 +115,16 @@ val = convert(os.environ["VAL_FILE"], "val.verl.parquet")
 print(f"TRAIN_FILE={shlex.quote(train)}")
 print(f"VAL_FILE={shlex.quote(val)}")
 PY_CONVERT
-)"
+)
+eval "${PREPARED_DATA_ENV}"
+
+if [[ -n "${DRV1_INPUT_MANIFEST:-}" ]]; then
+  python3 "${REPO_ROOT}/scripts/drv1/verify.py" freeze-inputs \
+    --model "${RESOLVED_MODEL_PATH}" \
+    --train-file "${TRAIN_FILE}" \
+    --val-file "${VAL_FILE}" \
+    --output "${DRV1_INPUT_MANIFEST}"
+fi
 
 # VERL_RESIZE_VERIFY=1 selects the verification version of this launcher, anything else the plain one:
 # every gpu_direct switch compares both sides (the workers read the variable), verl logs at DEBUG level

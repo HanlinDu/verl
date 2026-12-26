@@ -44,6 +44,8 @@ trainer:
   dynamic_resize:
     enable: true
     mode: schedule
+    hard_switch:
+      retain_batch_for_overlap: false
     trace:
       enable: false
       path: ""

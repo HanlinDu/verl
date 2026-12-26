@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "profile": "h20-8",
+  "model": "/models/Qwen2.5-1.5B-Instruct",
+  "train_file": "/datasets/gsm8k/train.parquet",
+  "val_file": "/datasets/gsm8k/test.parquet",
+  "work_root": "/evidence/drv1-work",
+  "ray_root": "/tmp",
+  "batch_size": 24,
+  "mini_batch_size": 12,
+  "samples": 4,
+  "response_length": 512,
+  "timeout": 1200,
+  "settle_timeout": 60
+}
