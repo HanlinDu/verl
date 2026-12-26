@@ -159,6 +159,35 @@ def rendezvous_worker_class():
     return RendezvousWorker
 
 
+def wait_for_listener_release(address, port, timeout=10):
+    """Check kernel socket ownership, not merely Ray's asynchronous actor status."""
+    family = socket.AF_INET6 if ":" in address else socket.AF_INET
+    deadline = time.monotonic() + timeout
+    while True:
+        with socket.socket(family, socket.SOCK_STREAM) as released:
+            released.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                released.bind((address, port))
+            except OSError as error:
+                if error.errno not in {48, 98}:
+                    raise
+                if time.monotonic() >= deadline:
+                    raise AssertionError("The rendezvous listener remained bound after owner termination") from error
+                time.sleep(0.02)
+            else:
+                return
+
+
+def test_rendezvous_release_wait_rejects_an_owned_listener():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as owner:
+        owner.bind(("127.0.0.1", 0))
+        owner.listen()
+        address, port = owner.getsockname()
+        with pytest.raises(AssertionError, match="remained bound"):
+            wait_for_listener_release(address, port, timeout=0.05)
+    wait_for_listener_release(address, port, timeout=1)
+
+
 def test_reserved_rendezvous_survives_delayed_initialization_and_reinitialization(rendezvous_ray_cluster):
     from verl.single_controller.ray.base import RayClassWithInitArgs, RayResourcePool, RayWorkerGroup
 
@@ -196,17 +225,7 @@ def test_reserved_rendezvous_survives_delayed_initialization_and_reinitializatio
         ray.get([worker.finish_group.remote() for worker in workers])
     for worker in workers:
         ray.kill(worker, no_restart=True)
-    for attempt in range(100):
-        with socket.socket(family, socket.SOCK_STREAM) as released:
-            released.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            try:
-                released.bind((address, port))
-            except OSError:
-                time.sleep(0.1)
-            else:
-                break
-    else:
-        pytest.fail("The rendezvous listener outlived all physical workers")
+    wait_for_listener_release(address, port)
 
 
 @pytest.mark.parametrize("enabled", [False, True])
@@ -402,10 +421,7 @@ def test_reserved_rendezvous_constructor_failure_releases_listener(rendezvous_ra
         )
     with pytest.raises(ray.exceptions.RayActorError):
         ray.get(captured["owner"].endpoint.remote(), timeout=10)
-    family = socket.AF_INET6 if ":" in captured["address"] else socket.AF_INET
-    with socket.socket(family, socket.SOCK_STREAM) as released:
-        released.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        released.bind((captured["address"], captured["port"]))
+    wait_for_listener_release(captured["address"], captured["port"])
 
 
 @pytest.mark.parametrize("error_type", [RuntimeError, KeyboardInterrupt, SystemExit])
