@@ -19,6 +19,7 @@ PPO Trainer with Ray-based single controller.
 This trainer supports model-agonistic model initialization with huggingface
 """
 
+import time
 import uuid
 from pprint import pprint
 from typing import Any, Optional
@@ -629,19 +630,59 @@ class SeparateRayPPOTrainer(RayPPOTrainer):
         # implement critic warmup
         if self.config.trainer.critic_warmup <= self.global_steps:
             # update actor
+            _trace = getattr(self, "_trace", None)
+            _version_before = getattr(self, "_trace_actor_version", 0)
+            _consumed_batch = getattr(self, "_trace_active_batch", 0)
+            if _trace is not None:
+                _trace.mark(
+                    "actor_update_begin", step=self.global_steps, batch=_consumed_batch, version_before=_version_before
+                )
             with marked_timer("update_actor", timing_raw, color="red"):
                 actor_output = self._update_actor(batch)
+            update_end_ns = time.monotonic_ns() if _trace is not None else None
+            if getattr(self, "_checkpoint_sync_active", False):
+                self._checkpoint_weight_version += 1
 
+            self._trace_actor_version = _version_before + 1
             actor_output_metrics = reduce_metrics(actor_output.meta_info["metrics"])
             metrics.update(actor_output_metrics)
+            if _trace is not None:
+                _trace.mark(
+                    "actor_update_end",
+                    ns=update_end_ns,
+                    step=self.global_steps,
+                    batch=_consumed_batch,
+                    version_before=_version_before,
+                    version_after=_version_before + 1,
+                    metrics={
+                        name: float(actor_output_metrics[name])
+                        for name in ("actor/loss", "actor/pg_loss", "actor/grad_norm", "actor/lr")
+                        if name in actor_output_metrics
+                    },
+                )
         return batch
 
     def _fit_update_weights(self):
         timing_raw = self.timing_raw
         if self.config.trainer.critic_warmup <= self.global_steps:
             # update weights from trainer to rollout
+            _trace = getattr(self, "_trace", None)
+            _before = getattr(self, "_trace_rollout_version", 0)
+            _target = getattr(self, "_trace_actor_version", 0)
+            if _trace is not None:
+                _trace.mark("sync_begin", step=self.global_steps, weight_version=_before, target_version=_target)
             with marked_timer("update_weights", timing_raw, color="red"):
-                self.checkpoint_manager.update_weights(self.global_steps)
+                if getattr(self, "_checkpoint_sync_active", False):
+                    self.checkpoint_manager.update_weights(
+                        self.global_steps,
+                        weight_version=self._checkpoint_weight_version,
+                        trainer_step=self.global_steps,
+                    )
+                else:
+                    self.checkpoint_manager.update_weights(self.global_steps)
+            self._trace_rollout_version = _target
+            if _trace is not None:
+                _trace.mark("sync_end", step=self.global_steps, weight_version=_target, weight_version_before=_before)
 
     def _fit_dump_data(self, batch: DataProto):
         timing_raw = self.timing_raw

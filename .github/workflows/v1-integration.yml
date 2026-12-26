@@ -50,11 +50,12 @@ jobs:
   cpu:
     name: drv1-cpu
     if: github.repository == 'HanlinDu/verl'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@0b93645e9fea7318ecaed2b359559ac225c90a2b # v5.3.0
         with:
@@ -63,36 +64,23 @@ jobs:
         run: |
           python -m pip install uv==0.9.5
           uv venv --python 3.12
-          uv pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
-          uv pip install pytest pytest-asyncio hydra-core numpy packaging \
-            tensordict==0.10.0 transformers==4.57.1 'ray[default]==2.49.2' psutil \
-            accelerate codetiming datasets dill pandas peft pyarrow pylatexenc \
-            torchdata wandb tensorboard uvicorn fastapi pyzmq msgspec cachetools pillow
-          uv pip install --no-deps -e .
-      - name: Run migration regression suites
+          export SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)"
+          uv pip install --require-hashes -r scripts/drv1/requirements-build.txt
+          uv pip sync --require-hashes --no-build-isolation scripts/drv1/requirements-cpu.txt
+          uv pip install --no-deps --no-build-isolation -e .
+      - name: Check acceptance tooling
         run: |
-          .venv/bin/python - <<'PY'
-          from pathlib import Path
-          import subprocess
-          import sys
-
-          tests = [
-              'tests/experimental/one_step_off_policy',
-              'tests/workers/test_training_worker_resize_snapshot_on_cpu.py',
-              'tests/workers/rollout/test_replica_on_cpu.py',
-              'tests/workers/rollout/test_hybrid_replica_reuse_on_cpu.py',
-              'tests/utils/test_fsdp_resize_on_cpu.py',
-              'tests/utils/test_fsdp_load_scope_on_cpu.py',
-          ]
-          follow_up = [
-              'tests/utils/test_resize_route_on_cpu.py',
-              'tests/workers/test_engine_lazy_import_on_cpu.py',
-              'tests/workers/test_engine_resize_teardown_on_cpu.py',
-              'tests/checkpoint_engine/test_nccl_finalize_idempotent_on_cpu.py',
-              'tests/checkpoint_engine/test_hccl_finalize_idempotent_on_cpu.py',
-              'tests/special_distributed/test_dtensor_cache_invalidation_on_cpu.py',
-              'tests/special_distributed/test_analyze_two_resize_trace_on_cpu.py',
-          ]
-          tests.extend(path for path in follow_up if Path(path).is_file())
-          subprocess.run([sys.executable, '-m', 'pytest', '-q', *tests], check=True)
-          PY
+          .venv/bin/ruff check scripts/drv1 tests/special_sanity/test_drv1_gate_on_cpu.py
+          .venv/bin/ruff format --check scripts/drv1 tests/special_sanity/test_drv1_gate_on_cpu.py
+      - name: Run candidate-bound CPU acceptance
+        run: |
+          .venv/bin/python scripts/drv1/verify.py cpu \
+            --output "$RUNNER_TEMP/drv1-cpu-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+      - name: Preserve acceptance evidence including failures
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: drv1-cpu-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/drv1-cpu-*
+          retention-days: 30
+          if-no-files-found: warn

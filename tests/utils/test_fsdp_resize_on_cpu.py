@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import io
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -32,6 +33,122 @@ from verl.utils.fsdp_resize import (
     order_units,
     transfer_fsdp2_runtime,
 )
+
+
+def _resize_fault_plan(tmp_path):
+    return {
+        "schema": 1,
+        "scope": "diagnostic",
+        "run_id": "a" * 32,
+        "rank": 0,
+        "old_ranks": [0, 1, 2, 3],
+        "new_ranks": [0, 1, 2, 3, 4, 5],
+        "record_dir": str(tmp_path / "fault"),
+    }
+
+
+def _install_resize_fault(monkeypatch, plan, binding=None):
+    from verl.utils import unified_trace
+
+    monkeypatch.setenv("DRV1_RESIZE_FAULT_JSON", json.dumps(plan))
+    monkeypatch.setattr(fsdp_resize.dist, "get_world_size", lambda: 8)
+    monkeypatch.setattr(unified_trace, "case_binding_from_environment", lambda: binding)
+    monkeypatch.setattr(
+        fsdp_resize, "_resize_fault_clock_identity", lambda: {"boot_id": "synthetic-boot", "time_namespace": "time:[1]"}
+    )
+
+
+def test_disabled_resize_fault_has_no_queries_or_files(monkeypatch, tmp_path):
+    monkeypatch.delenv("DRV1_RESIZE_FAULT_JSON", raising=False)
+    monkeypatch.setattr(fsdp_resize.dist, "get_world_size", lambda: pytest.fail("Disabled fault must be a no-op"))
+    fsdp_resize.inject_resize_precheck_failure([0, 1], [0, 1, 2], 0)
+    assert not list(tmp_path.iterdir())
+
+
+def test_resize_fault_records_exact_provenance_before_raising(monkeypatch, tmp_path):
+    plan = _resize_fault_plan(tmp_path)
+    _install_resize_fault(monkeypatch, plan)
+    with pytest.raises(RuntimeError, match=f"DRV1_RESIZE_PRECHECK_FAULT:{plan['run_id']}:rank0"):
+        fsdp_resize.inject_resize_precheck_failure(plan["old_ranks"], plan["new_ranks"], 0)
+    record = json.loads(next((tmp_path / "fault").glob("*.json")).read_text())
+    assert record["injection_point"] == "precheck-before-target-build"
+    assert record["old_ranks"] == plan["old_ranks"]
+    assert record["new_ranks"] == plan["new_ranks"]
+    assert record["world_size"] == 8
+    assert record["case_binding"] is None
+    assert record["error_type"] == "RuntimeError"
+    assert record["boot_id"] == "synthetic-boot"
+    assert record["time_namespace"] == "time:[1]"
+    with pytest.raises(FileExistsError):
+        fsdp_resize.inject_resize_precheck_failure(plan["old_ranks"], plan["new_ranks"], 0)
+
+
+@pytest.mark.parametrize("mismatch", ["rank", "old", "new"])
+def test_resize_fault_only_targets_the_selected_transition(monkeypatch, tmp_path, mismatch):
+    plan = _resize_fault_plan(tmp_path)
+    _install_resize_fault(monkeypatch, plan)
+    old = [0, 1] if mismatch == "old" else plan["old_ranks"]
+    new = [0, 1, 2, 3] if mismatch == "new" else plan["new_ranks"]
+    fsdp_resize.inject_resize_precheck_failure(old, new, 1 if mismatch == "rank" else 0)
+    assert not (tmp_path / "fault").exists()
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("schema", True),
+        ("scope", "unknown"),
+        ("run_id", "not-an-id"),
+        ("rank", -1),
+        ("old_ranks", [0, 0]),
+        ("new_ranks", [0, 8]),
+        ("record_dir", "relative"),
+    ],
+)
+def test_resize_fault_rejects_invalid_plans_before_writing(monkeypatch, tmp_path, field, value):
+    plan = _resize_fault_plan(tmp_path)
+    plan[field] = value
+    _install_resize_fault(monkeypatch, plan)
+    with pytest.raises(ValueError):
+        fsdp_resize.inject_resize_precheck_failure([0, 1, 2, 3], [0, 1, 2, 3, 4, 5], 0)
+    assert not (tmp_path / "fault").exists()
+
+
+def test_resize_fault_rejects_duplicate_json_keys(monkeypatch):
+    monkeypatch.setenv("DRV1_RESIZE_FAULT_JSON", '{"schema":1,"schema":1}')
+    with pytest.raises(ValueError, match="Duplicate"):
+        fsdp_resize.inject_resize_precheck_failure([0], [0, 1], 0)
+
+
+@pytest.mark.parametrize("scope", ["diagnostic", "candidate"])
+def test_resize_fault_cannot_target_another_acceptance_case(monkeypatch, tmp_path, scope):
+    plan = _resize_fault_plan(tmp_path)
+    plan["scope"] = scope
+    _install_resize_fault(monkeypatch, plan, {"case": "resize", "run_id": plan["run_id"]})
+    with pytest.raises(ValueError):
+        fsdp_resize.inject_resize_precheck_failure(plan["old_ranks"], plan["new_ranks"], 0)
+    assert not (tmp_path / "fault").exists()
+
+
+def test_candidate_fault_requires_matching_run_binding(monkeypatch, tmp_path):
+    plan = _resize_fault_plan(tmp_path)
+    plan["scope"] = "candidate"
+    _install_resize_fault(monkeypatch, plan, {"case": "failure-cleanup", "run_id": "b" * 32})
+    with pytest.raises(ValueError, match="bound failure-cleanup"):
+        fsdp_resize.inject_resize_precheck_failure(plan["old_ranks"], plan["new_ranks"], 0)
+    binding = {"case": "failure-cleanup", "run_id": plan["run_id"]}
+    _install_resize_fault(monkeypatch, plan, binding)
+    with pytest.raises(RuntimeError, match="DRV1_RESIZE_PRECHECK_FAULT"):
+        fsdp_resize.inject_resize_precheck_failure(plan["old_ranks"], plan["new_ranks"], 0)
+    assert json.loads(next((tmp_path / "fault").glob("*.json")).read_text())["case_binding"] == binding
+
+
+def test_resize_fault_never_invents_evidence_when_recording_fails(monkeypatch, tmp_path):
+    plan = _resize_fault_plan(tmp_path)
+    (tmp_path / "fault").write_text("not a directory")
+    _install_resize_fault(monkeypatch, plan)
+    with pytest.raises(OSError):
+        fsdp_resize.inject_resize_precheck_failure(plan["old_ranks"], plan["new_ranks"], 0)
 
 
 @pytest.mark.parametrize(

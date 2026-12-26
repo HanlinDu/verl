@@ -78,6 +78,10 @@ class AgentLoopConfig(BaseConfig):
     # Security: This class will be dynamically imported via importlib. Only use trusted class paths.
     agent_loop_manager_class: Optional[str] = None
 
+    # Keep the exact AgentLoopWorker pool across a hybrid dynamic resize instead of
+    # killing and recreating it. Default off preserves the baseline path.
+    reuse_on_resize: bool = False
+
 
 @dataclass
 class TraceConfig(BaseConfig):
@@ -139,6 +143,11 @@ class CheckpointEngineConfig(BaseConfig):
     # backend is instantiated, allowing custom backends to register themselves
     # in CheckpointEngineRegistry.
     custom_backend_module: Optional[str] = None
+    # Keep only the current healthy NCCL weight-transfer group across updates.
+    reuse_group: bool = False
+    # Observation is independent of reuse so both timing arms can record equally.
+    record_weight_sync: bool = False
+    weight_sync_record_dir: Optional[str] = None
 
 
 @dataclass

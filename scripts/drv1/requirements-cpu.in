@@ -1,0 +1,24 @@
+-r requirements-contracts.txt
+-r requirements-build.txt
+torch @ https://download-r2.pytorch.org/whl/cpu/torch-2.8.0%2Bcpu-cp312-cp312-manylinux_2_28_x86_64.whl#sha256=cb9a8ba8137ab24e36bf1742cb79a1294bd374db570f09fc15a5e1318160db4e
+packaging==25.0
+tensordict==0.10.0
+transformers==4.57.1
+ray[default]==2.49.2
+accelerate==1.16.0
+codetiming==1.4.0
+datasets==5.0.1
+dill==0.4.1
+pandas==3.1.2
+peft==0.22.0
+pyarrow==26.0.1
+pylatexenc==2.11
+torchdata==0.11.0
+wandb==0.32.0
+tensorboard==2.22.0
+uvicorn==0.58.0
+fastapi==0.168.3
+pyzmq==27.3.0
+msgspec==0.23.0
+cachetools==8.0.5
+pillow==13.0.0

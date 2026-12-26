@@ -222,3 +222,68 @@ This processes the tensor in chunks of shape ``[chunk_size, voc]`` (e.g., 2048) 
 Additionally, during training, standard gradient checkpointing (``enable_gradient_checkpointing=True``) does not apply to entropy calculations. To reduce memory peaks in this context, set:
 ``actor_rollout_ref.actor.entropy_checkpointing = True``
 This enables entropy recomputation specifically for the entropy calculation, lowering memory usage during training.
+
+Current-member checkpoint group reuse
+------------------------------------
+
+Single-node one-step-off hybrid vLLM training with the builtin NCCL backend
+and GPU-direct resize can opt in to retaining its current weight-transfer
+communicator:
+
+.. code-block:: yaml
+
+    actor_rollout_ref:
+      rollout:
+        checkpoint_engine:
+          reuse_group: true
+          record_weight_sync: true
+          weight_sync_record_dir: /absolute/path/to/this-run/weight-sync-events
+
+Both switches default to false and are independent. Disabled recipes retain
+their existing synchronization and ``global_steps`` semantics. This option
+does not cache actor-resize communicators or change generation/training order.
+Unsupported backends, custom managers and multi-node layouts reject opt-in
+before constructing models. Every synchronization still prepares and releases
+its temporary weight buckets; only the current healthy communicator can remain.
+
+Membership includes ordered sender/receiver roles, all actor roles, Ray actor
+and process incarnation, engine instance, node and physical GPU assignment.
+Unexpected membership or native-resource loss fails closed, without automatic
+rebuild or retry. Controlled resize closes the old group before retiring its
+members. Normal, early and exceptional training exits release owned groups
+without constructing replacements. Manager cleanup attempts every original
+member within one shared 30-second wait budget; incomplete release is a failure.
+
+Observation is per-process JSONL using local monotonic and wall clocks. Ray
+registration, native communicator creation, reuse and destruction are separate
+events. Native creation wraps the actual factory call inside the existing
+barrier, while group destruction is a Ray teardown envelope verified against
+its released native resource map, not a pure native-destruction timer. The
+binding is verified against Ray's current registry/cache structure and rejects
+unsupported layouts rather than guessing. GPU behavior still requires explicit
+runtime validation; local CPU boundary substitutes do not establish GPU speed.
+Creation-observation failures are deferred until the existing native barrier,
+group-end and cache insertion finish. If native initialization itself fails
+before that boundary, cleanup still attempts known objects, sockets and buffers,
+but reports sticky unconfirmed release rather than claiming complete cleanup.
+Ray's detached rendezvous store may remain when no native cache entry was made;
+this option does not guess store names, retry native initialization or rebuild.
+
+
+``weight_version`` identifies successfully completed actor updates independently
+of the unchanged legacy ``global_steps`` label. Receiver application is recorded
+after all buckets and post-load transformations complete. Recording/observation
+failures drain the existing bucket acknowledgements before raising the original
+error, preventing new observation code from abandoning the sender's protocol.
+
+Content observation is bounded to the first 16 transferred names and at most
+64 evenly spaced elements per tensor. Actual loaded model parameters are
+sampled separately. Evidence explicitly distinguishes ``full-small``,
+``sampled-match`` and ``not-comparable``; packed, sharded, renamed or cast layouts
+do not receive fabricated equality proof. An empty comparable set is not a
+content-correctness acceptance. The observation overhead must be reported and
+enabled equally in both arms of any timing comparison.
+
+Existing retained-batch and unified-trace features are not included in this
+standalone option. Combining them requires preserving their actual scheduling
+and trace contracts; this option alone is not an already-frozen GPU experiment.

@@ -14,11 +14,104 @@
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from verl.experimental.one_step_off_policy.staging_backend import load_paged_optimizer_state_dict
 from verl.workers import engine_workers
 from verl.workers.engine_workers import TrainingWorker
+
+
+@pytest.mark.parametrize("error_type", [RuntimeError, OSError, KeyboardInterrupt, SystemExit])
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_resize_failure_preserves_original_error_and_never_commits(monkeypatch, error_type, cleanup_fails):
+    from verl.utils import fsdp_resize
+
+    original = error_type("original transfer failure")
+    calls = []
+
+    def transfer(*args, **kwargs):
+        calls.append("transfer")
+        raise original
+
+    def abort():
+        calls.append("abort")
+        if cleanup_fails:
+            raise RuntimeError("cleanup failure")
+
+    def agreed(error, *args):
+        assert error is None
+
+    monkeypatch.setattr(fsdp_resize, "raise_if_any_failed", agreed)
+    monkeypatch.setattr(engine_workers.torch.distributed, "get_rank", lambda: 0)
+    monkeypatch.setattr(engine_workers.torch.distributed, "barrier", lambda **kwargs: None)
+    monkeypatch.setattr(engine_workers.torch.distributed, "new_group", lambda **kwargs: object())
+    monkeypatch.setattr(
+        engine_workers, "get_torch_device", lambda: SimpleNamespace(reset_peak_memory_stats=lambda: None)
+    )
+    monkeypatch.setattr(engine_workers, "get_device_name", lambda: "cpu")
+    monkeypatch.setattr(engine_workers, "get_device_id", lambda: 0)
+    worker = object.__new__(TrainingWorker)
+    worker.engine = SimpleNamespace(
+        process_group=object(),
+        check_gpu_direct_resize_supported=lambda: None,
+        prepare_resize_target=lambda *args, **kwargs: None,
+        transfer_resize_state=transfer,
+        abort_resize=abort,
+        commit_resize=lambda: pytest.fail("A failed resize must not commit the target"),
+    )
+    with pytest.raises(error_type) as raised:
+        worker.resize_runtime([0], [0])
+    assert raised.value is original
+    assert calls == ["transfer", "abort"]
+    if cleanup_fails:
+        assert any("cleanup failure" in note for note in original.__notes__)
+
+
+def test_resize_cleanup_logging_failure_cannot_replace_original_error(monkeypatch):
+    def fail_logging(*args, **kwargs):
+        raise OSError("diagnostic logger failed")
+
+    monkeypatch.setattr(engine_workers.logger, "error", fail_logging)
+    test_resize_failure_preserves_original_error_and_never_commits(monkeypatch, RuntimeError, True)
+
+
+def test_resize_fault_is_agreed_before_build_or_commit(monkeypatch):
+    from verl.utils import fsdp_resize
+
+    calls = []
+
+    def inject(*args):
+        calls.append("injected")
+        raise RuntimeError("controlled precheck failure")
+
+    def agreed(error, *args):
+        calls.append("agreed")
+        assert "controlled precheck failure" in error
+        raise RuntimeError(error)
+
+    monkeypatch.setattr(fsdp_resize, "inject_resize_precheck_failure", inject)
+    monkeypatch.setattr(fsdp_resize, "raise_if_any_failed", agreed)
+    monkeypatch.setattr(engine_workers.torch.distributed, "get_rank", lambda: 0)
+    monkeypatch.setattr(engine_workers.torch.distributed, "barrier", lambda **kwargs: None)
+    monkeypatch.setattr(engine_workers.torch.distributed, "new_group", lambda **kwargs: object())
+    monkeypatch.setattr(
+        engine_workers, "get_torch_device", lambda: SimpleNamespace(reset_peak_memory_stats=lambda: None)
+    )
+    monkeypatch.setattr(engine_workers, "get_device_name", lambda: "cpu")
+    monkeypatch.setattr(engine_workers, "get_device_id", lambda: 0)
+    worker = object.__new__(TrainingWorker)
+    worker.engine = SimpleNamespace(
+        process_group=object(),
+        check_gpu_direct_resize_supported=lambda: None,
+        prepare_resize_target=lambda *args, **kwargs: pytest.fail("No target may be built after the failed precheck"),
+        transfer_resize_state=lambda *args, **kwargs: pytest.fail("No state transfer may start"),
+        abort_resize=lambda: calls.append("aborted"),
+        commit_resize=lambda: pytest.fail("No failed target may be committed"),
+    )
+    with pytest.raises(RuntimeError, match="controlled precheck failure"):
+        worker.resize_runtime([0], [0, 1])
+    assert calls == ["injected", "agreed", "aborted"]
 
 
 def test_available_disk_bytes_uses_existing_parent_for_missing_stage_path(tmp_path):
