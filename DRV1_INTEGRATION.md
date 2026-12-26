@@ -76,6 +76,11 @@ uv pip install --no-deps --no-build-isolation -e .
 .venv/bin/python scripts/drv1/verify.py cpu --output /tmp/drv1-cpu-UNIQUE
 ```
 
+GPU 使用独立的 243 包制品清单、完整哈希锁与离线 bootstrap，
+见 [单机 H20 环境说明](docs/contributing/drv1-gpu-environment.md)。
+不要将 CPU 锁装入 GPU 环境，也不要把环境安装成功当成 GPU 验收。
+GPU 依赖锁、制品清单与 bootstrap 脚本是运行相关变化，不属于免 GPU 验收的治理文件。
+
 锁文件更新必须经过审查，再重新验收，不能把安装不匹配解释为已有结果仍有效：
 
 ```bash

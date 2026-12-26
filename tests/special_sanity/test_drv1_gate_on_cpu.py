@@ -13,9 +13,11 @@
 # limitations under the License.
 """#3 verifier regressions. All GPU fixtures are synthetic, never GPU execution evidence."""
 
+import ast
 import asyncio
 import copy
 import hashlib
+import importlib.metadata
 import importlib.util
 import io
 import json
@@ -4394,3 +4396,211 @@ def test_checkpoint_case_assembly_produces_a_complete_bound_case_without_review(
     assert "reviewed_by" not in case
     assert verify.load(request.output / "assembly.json") == {"status": "assembled", "errors": []}
     verify.read_checkpoint_bundle(request.output, binding)
+
+
+@pytest.fixture
+def gpu_bootstrap_fixture(tmp_path):
+    tool = tmp_path / "tool"
+    tool.mkdir()
+    script = tool / "bootstrap_gpu.sh"
+    original = Path(__file__).parents[2] / "scripts/drv1/bootstrap_gpu.sh"
+    shutil.copyfile(original, script)
+    wheelhouse = tmp_path / "wheels"
+    wheelhouse.mkdir()
+    contents = b"Synthetic integrity fixture, not an installable wheel.\n"
+    wheel = wheelhouse / "sample-1.0-py3-none-any.whl"
+    wheel.write_bytes(contents)
+    checksum = hashlib.sha256(contents).hexdigest()
+    profile = {
+        "schema": 1,
+        "profile": "h20-8-cu130",
+        "python": {"implementation": "CPython", "major": 3, "minor": 12},
+        "platform": {"system": "Linux", "machine": "x86_64"},
+        "uv_version": "0.9.5",
+        "package_count": 1,
+        "packages": [
+            {
+                "name": "sample",
+                "version": "1.0",
+                "filename": wheel.name,
+                "sha256": checksum,
+                "metadata_sha256": "0" * 64,
+                "bytes": len(contents),
+            }
+        ],
+    }
+    manifest = tool / "gpu-h20-cu130-artifacts.json"
+    write(manifest, profile)
+    requirements = tool / "requirements-gpu-h20-cu130.txt"
+    requirements.write_text(f"sample==1.0 --hash=sha256:{checksum}\n")
+    return SimpleNamespace(
+        script=script,
+        wheelhouse=wheelhouse,
+        wheel=wheel,
+        manifest=manifest,
+        requirements=requirements,
+        profile=profile,
+        output=tmp_path / "new-output",
+    )
+
+
+def run_gpu_bootstrap_fixture(fixture):
+    return subprocess.run(
+        [
+            "bash",
+            str(fixture.script),
+            "--wheelhouse",
+            str(fixture.wheelhouse),
+            "--output",
+            str(fixture.output),
+            "--verify-only",
+        ],
+        env={**os.environ, "PYTHON": sys.executable},
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+
+
+def test_gpu_bootstrap_verifies_artifacts_without_claiming_execution(gpu_bootstrap_fixture):
+    fixture = gpu_bootstrap_fixture
+    result = run_gpu_bootstrap_fixture(fixture)
+    assert result.returncode == 0, result.stderr
+    receipt = verify.load(fixture.output / "bootstrap.json")
+    assert receipt["status"] == "verified-artifacts-only"
+    assert receipt["gpu_acceptance"] is False
+    assert receipt["commands"] == []
+    assert not (fixture.output / "venv").exists()
+    assert receipt["manifest_sha256"] == verify.digest(fixture.manifest)
+
+
+@pytest.mark.parametrize(
+    "defect",
+    [
+        "missing",
+        "changed-bytes",
+        "symlink",
+        "unsafe-name",
+        "duplicate-package",
+        "count-mismatch",
+        "boolean-size",
+        "bad-metadata-hash",
+        "bad-version",
+        "bad-profile",
+        "requirements",
+        "crlf-requirements",
+        "duplicate-json-key",
+    ],
+)
+def test_gpu_bootstrap_rejects_incomplete_or_ambiguous_artifacts(gpu_bootstrap_fixture, defect):
+    fixture = gpu_bootstrap_fixture
+    package = fixture.profile["packages"][0]
+    if defect == "missing":
+        fixture.wheel.unlink()
+    elif defect == "changed-bytes":
+        fixture.wheel.write_bytes(b"x" * package["bytes"])
+    elif defect == "symlink":
+        actual = fixture.wheel.with_suffix(".original")
+        fixture.wheel.rename(actual)
+        fixture.wheel.symlink_to(actual)
+    elif defect == "unsafe-name":
+        package["filename"] = "../outside.whl"
+    elif defect == "duplicate-package":
+        fixture.profile["packages"].append(copy.deepcopy(package))
+        fixture.profile["package_count"] = 2
+    elif defect == "count-mismatch":
+        fixture.profile["package_count"] = 2
+    elif defect == "boolean-size":
+        package["bytes"] = True
+    elif defect == "bad-metadata-hash":
+        package["metadata_sha256"] = "unverified"
+    elif defect == "bad-version":
+        package["version"] = "1.0\n--extra-index-url=https://invalid.example"
+    elif defect == "bad-profile":
+        fixture.profile["profile"] = "unreviewed"
+    elif defect == "requirements":
+        fixture.requirements.write_text("sample==2.0\n")
+    elif defect == "crlf-requirements":
+        fixture.requirements.write_bytes(fixture.requirements.read_bytes().replace(b"\n", b"\r\n"))
+    write(fixture.manifest, fixture.profile)
+    if defect == "duplicate-json-key":
+        text = fixture.manifest.read_text().replace('"schema": 1', '"schema": 1, "schema": 1')
+        fixture.manifest.write_text(text)
+    result = run_gpu_bootstrap_fixture(fixture)
+    assert result.returncode != 0
+    assert not fixture.output.exists()
+    assert json.loads(result.stderr)["status"] == "failed"
+
+
+@pytest.mark.parametrize("kind", ["directory", "file", "symlink"])
+def test_gpu_bootstrap_never_changes_existing_output(gpu_bootstrap_fixture, kind):
+    fixture = gpu_bootstrap_fixture
+    if kind == "file":
+        fixture.output.write_text("existing user data")
+        protected = fixture.output
+    else:
+        actual = fixture.output if kind == "directory" else fixture.output.with_name("original-output")
+        actual.mkdir()
+        protected = actual / "keep.txt"
+        protected.write_text("existing user data")
+        if kind == "symlink":
+            fixture.output.symlink_to(actual)
+    result = run_gpu_bootstrap_fixture(fixture)
+    assert result.returncode != 0
+    assert protected.read_text() == "existing user data"
+    if kind != "file":
+        assert sorted(path.name for path in fixture.output.iterdir()) == ["keep.txt"]
+
+
+@pytest.mark.parametrize("tamper", [False, True])
+def test_gpu_bootstrap_metadata_hashes_raw_bytes_not_normalized_text(tmp_path, monkeypatch, tamper):
+    script = (Path(__file__).parents[2] / "scripts/drv1/bootstrap_gpu.sh").read_text()
+    embedded = script.split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+    assignment = next(
+        node
+        for node in ast.walk(ast.parse(embedded))
+        if isinstance(node, ast.Assign)
+        and any(isinstance(target, ast.Name) and target.id == "installed_check" for target in node.targets)
+    )
+    checker = ast.literal_eval(assignment.value)
+    metadata_file = tmp_path / "sample-1.0.dist-info/METADATA"
+    metadata_file.parent.mkdir()
+    raw = b"Metadata-Version: 2.1\r\nName: sample\r\nVersion: 1.0\r\n"
+    metadata_file.write_bytes(raw.replace(b"\r\n", b"\n") if tamper else raw)
+    manifest = tmp_path / "manifest.json"
+    write(
+        manifest,
+        {"packages": [{"name": "sample", "version": "1.0", "metadata_sha256": hashlib.sha256(raw).hexdigest()}]},
+    )
+    distribution = SimpleNamespace(
+        metadata={"Name": "sample"},
+        version="1.0",
+        files=[Path("sample-1.0.dist-info/METADATA")],
+        locate_file=lambda entry: tmp_path / entry,
+        read_text=lambda name: pytest.fail("Text decoding must not replace the original metadata bytes"),
+    )
+    monkeypatch.setattr(importlib.metadata, "distributions", lambda: [distribution])
+    monkeypatch.setattr(sys, "prefix", str(tmp_path))
+    monkeypatch.setattr(sys, "argv", ["metadata-check", str(manifest)])
+    if tamper:
+        with pytest.raises(AssertionError):
+            exec(compile(checker, "<bootstrap-metadata-test>", "exec"), {})
+    else:
+        exec(compile(checker, "<bootstrap-metadata-test>", "exec"), {})
+
+
+def test_gpu_profile_data_is_portable_and_not_a_governance_only_change():
+    directory = Path(__file__).parents[2] / "scripts/drv1"
+    manifest = verify.load(directory / "gpu-h20-cu130-artifacts.json")
+    packages = manifest["packages"]
+    assert len(packages) == manifest["package_count"] == 243
+    assert len({package["name"] for package in packages}) == len(packages)
+    expected = "".join(
+        f"{package['name']}=={package['version']} --hash=sha256:{package['sha256']}\n"
+        for package in sorted(packages, key=lambda item: item["name"])
+    )
+    assert (directory / "requirements-gpu-h20-cu130.txt").read_bytes() == expected.encode()
+    serialized = json.dumps(manifest)
+    assert all(private not in serialized for private in ("/Users/", "/root/", "/file_system/", "GPU-"))
+    for filename in ("bootstrap_gpu.sh", "gpu-h20-cu130-artifacts.json", "requirements-gpu-h20-cu130.txt"):
+        assert not verify.governance_only(["scripts/drv1/" + filename])
