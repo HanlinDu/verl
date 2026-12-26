@@ -110,6 +110,27 @@ def get_master_addr_port(master_port_range: Optional[list[int]] = None) -> tuple
     return addr, str(port)
 
 
+@ray.remote(num_cpus=0, max_restarts=0)
+class RayRendezvousStore:
+    """Own the listening store before publishing a training rendezvous endpoint."""
+
+    def __init__(self):
+        from torch.distributed import TCPStore
+
+        self._address = ray.util.get_node_ip_address().strip("[]")
+        self._store = TCPStore(
+            host_name=self._address,
+            port=0,
+            world_size=None,
+            is_master=True,
+            wait_for_workers=False,
+        )
+
+    def endpoint(self) -> tuple[str, str]:
+        """Return the already-listening endpoint without relinquishing ownership."""
+        return self._address, str(self._store.port)
+
+
 class RayResourcePool(ResourcePool):
     def __init__(
         self,
@@ -446,12 +467,30 @@ class RayWorkerGroup(WorkerGroup):
             worker_names: Names of existing workers to attach to
             ray_wait_register_center_timeout: Timeout for waiting on register center
             **kwargs: Additional keyword arguments
+
+                ``reserve_global_store=True`` requires workers using
+                ``initialize_global_process_group_ray`` and retains a CPU-only
+                rendezvous owner through physical workers and controller views.
         """
         self._master_addr = kwargs.pop("master_addr", None)
         self._master_port = kwargs.pop("master_port", None)
         self.use_gpu = kwargs.pop("use_gpu", resource_pool.use_gpu if resource_pool is not None else True)
         self._ray_master_port_range = kwargs.pop("master_port_range", None)
+        self._reserve_global_store = kwargs.pop("reserve_global_store", False)
+        self._global_store_owner = None
+        self._pending_store_holds = []
+        if type(self._reserve_global_store) is not bool:
+            raise ValueError("reserve_global_store must be a boolean")
+        if self._reserve_global_store and (
+            self._master_addr is not None
+            or self._master_port is not None
+            or self._ray_master_port_range is not None
+            or detached
+        ):
+            raise ValueError("Reserved rendezvous cannot use manual endpoints, port ranges or detached workers")
         super().__init__(resource_pool=resource_pool, **kwargs)
+        if self._reserve_global_store and self._is_init_with_detached_workers:
+            raise ValueError("Reserved rendezvous requires an owning physical worker group")
         self.ray_cls_with_init = ray_cls_with_init
         self.name_prefix = get_random_string(length=6) if name_prefix is None else name_prefix
         self._ray_wait_register_center_timeout = ray_wait_register_center_timeout
@@ -471,27 +510,44 @@ class RayWorkerGroup(WorkerGroup):
             assert self._is_init_with_detached_workers
             self._worker_names = worker_names
 
-        if self._is_init_with_detached_workers:
-            self._init_with_detached_workers(worker_names=worker_names, worker_handles=worker_handles)
-        elif isinstance(resource_pool, SubRayResourcePool):
-            self._init_with_subresource_pool(
-                resource_pool=resource_pool,
-                ray_cls_with_init=ray_cls_with_init,
-                bin_pack=bin_pack,
-                detached=detached,
-                worker_env=self.customized_worker_env,
-            )
-        else:
-            self._init_with_resource_pool(
-                resource_pool=resource_pool,
-                ray_cls_with_init=ray_cls_with_init,
-                bin_pack=bin_pack,
-                detached=detached,
-                worker_env=self.customized_worker_env,
-            )
-
-        if ray_cls_with_init is not None:
-            self._bind_worker_method(self.ray_cls_with_init.cls, func_generator)
+        try:
+            if self._is_init_with_detached_workers:
+                self._init_with_detached_workers(worker_names=worker_names, worker_handles=worker_handles)
+            elif isinstance(resource_pool, SubRayResourcePool):
+                self._init_with_subresource_pool(
+                    resource_pool=resource_pool,
+                    ray_cls_with_init=ray_cls_with_init,
+                    bin_pack=bin_pack,
+                    detached=detached,
+                    worker_env=self.customized_worker_env,
+                )
+            else:
+                self._init_with_resource_pool(
+                    resource_pool=resource_pool,
+                    ray_cls_with_init=ray_cls_with_init,
+                    bin_pack=bin_pack,
+                    detached=detached,
+                    worker_env=self.customized_worker_env,
+                )
+            if self._reserve_global_store:
+                ray.get(self._pending_store_holds)
+                self._pending_store_holds.clear()
+            if ray_cls_with_init is not None:
+                self._bind_worker_method(self.ray_cls_with_init.cls, func_generator)
+        except BaseException as original_error:
+            if self._global_store_owner is not None:
+                for actor in [*self._workers, self._global_store_owner]:
+                    try:
+                        ray.kill(actor, no_restart=True)
+                    except BaseException as cleanup_error:
+                        try:
+                            original_error.add_note(f"Reserved group cleanup also failed: {cleanup_error!r}")
+                        except Exception:
+                            pass
+                self._workers.clear()
+                self._pending_store_holds.clear()
+                self._global_store_owner = None
+            raise
 
         self.wg_dict = None
         self.method_names = []
@@ -520,13 +576,16 @@ class RayWorkerGroup(WorkerGroup):
     def _get_master_addr_port(self, pg, bundle_index=0, master_port_range=None):
         """Get master addr and port for this worker group"""
         if self._master_addr is None and self._master_port is None:
-            self._master_addr, self._master_port = ray.get(
-                get_master_addr_port.options(
-                    scheduling_strategy=PlacementGroupSchedulingStrategy(
-                        placement_group=pg, placement_group_bundle_index=bundle_index
-                    ),
-                ).remote(master_port_range=master_port_range)
-            )
+            strategy = PlacementGroupSchedulingStrategy(placement_group=pg, placement_group_bundle_index=bundle_index)
+            if getattr(self, "_reserve_global_store", False):
+                self._global_store_owner = RayRendezvousStore.options(scheduling_strategy=strategy).remote()
+                self._master_addr, self._master_port = ray.get(self._global_store_owner.endpoint.remote())
+            else:
+                self._master_addr, self._master_port = ray.get(
+                    get_master_addr_port.options(scheduling_strategy=strategy).remote(
+                        master_port_range=master_port_range
+                    )
+                )
         elif self._master_addr is not None and self._master_port is not None:
             logger.debug(f"{self._master_addr=} {self._master_port=}")
         else:
@@ -637,6 +696,7 @@ class RayWorkerGroup(WorkerGroup):
             "RAY_LOCAL_WORLD_SIZE": str(local_world_size),
             "MASTER_ADDR": self._master_addr,
             "MASTER_PORT": self._master_port,
+            "VERL_RAY_EXTERNAL_STORE": "1" if getattr(self, "_reserve_global_store", False) else "0",
         }
         if worker_env is not None:
             logging.debug(f"Appending ray class env, origin: {env_vars}, customized env: {worker_env}")
@@ -681,6 +741,8 @@ class RayWorkerGroup(WorkerGroup):
         )
         self._workers.append(worker)
         self._worker_names.append(name)
+        if getattr(self, "_reserve_global_store", False):
+            self._pending_store_holds.append(worker.set_global_rendezvous_store.remote(self._global_store_owner))
 
     @property
     def worker_names(self):
@@ -750,8 +812,19 @@ class RayWorkerGroup(WorkerGroup):
             # Keep the logical role so a later subgroup() can rebind the
             # prefixed methods to the new controller-side worker view.
             new_worker_group.sub_cls_name = prefix
+            new_worker_group._inherit_global_store(self)
             new_worker_group_dict[prefix] = new_worker_group
         return new_worker_group_dict
+
+    def _inherit_global_store(self, parent):
+        """Keep a physical group's store alive through each controller-side view."""
+        if getattr(parent, "_reserve_global_store", False):
+            if parent._global_store_owner is None:
+                raise RuntimeError("A reserved rendezvous has no owner")
+            self._reserve_global_store = True
+            self._global_store_owner = parent._global_store_owner
+            self._master_addr = parent._master_addr
+            self._master_port = parent._master_port
 
     def spawn_fused(self, prefix_set):
         """Create a dictionary of worker groups for fused workers.
@@ -806,6 +879,7 @@ class RayWorkerGroup(WorkerGroup):
         # prefix. Preserve the spawned logical role so prefixed WorkerDict
         # methods can be exposed through the same unprefixed API.
         subgroup.sub_cls_name = self.sub_cls_name
+        subgroup._inherit_global_store(self)
         subgroup._worker_names = [self._worker_names[index] for index in indices]
         subgroup._world_size = len(indices)
         subgroup._dispatch_info = {}

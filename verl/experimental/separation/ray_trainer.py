@@ -193,6 +193,10 @@ class SeparateRayPPOTrainer(RayPPOTrainer):
             )
             self.resource_pool_to_cls[resource_pool][str(Role.RewardModel)] = rm_cls
 
+    def _worker_group_options(self):
+        """Return additional worker-group options without changing ordinary defaults."""
+        return {}
+
     def _init_worker_groups(self):
         # initialize WorkerGroup
         # NOTE: if you want to use a different resource pool for each role, which can support different parallel size,
@@ -201,7 +205,7 @@ class SeparateRayPPOTrainer(RayPPOTrainer):
         # See https://github.com/verl-project/verl/blob/master/examples/tutorial/ray/tutorial.ipynb
         # for more information.
         all_wg = {}
-        wg_kwargs = {}  # Setting up kwargs for RayWorkerGroup
+        wg_kwargs = dict(self._worker_group_options())
         if OmegaConf.select(self.config.trainer, "ray_wait_register_center_timeout") is not None:
             wg_kwargs["ray_wait_register_center_timeout"] = self.config.trainer.ray_wait_register_center_timeout
         if OmegaConf.select(self.config.global_profiler, "steps") is not None:

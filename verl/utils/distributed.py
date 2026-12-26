@@ -118,6 +118,7 @@ def clear_dtensor_dispatch_caches():
 
 
 def initialize_global_process_group_ray(timeout_second=None, backend=None):
+    """Initialize the default group, connecting to an owned store only when explicitly configured."""
     # in current ray environment, LOCAL_RANK is always zero.
 
     import torch.distributed
@@ -127,6 +128,32 @@ def initialize_global_process_group_ray(timeout_second=None, backend=None):
     if not torch.distributed.is_initialized():
         rank = int(os.environ.get("RANK", 0))
         world_size = int(os.environ.get("WORLD_SIZE", 1))
+        external_store = os.environ.get("VERL_RAY_EXTERNAL_STORE", "0")
+        if external_store not in {"0", "1"}:
+            raise ValueError("VERL_RAY_EXTERNAL_STORE must be 0 or 1")
+        if external_store == "1":
+            if os.environ.get("DIST_INIT_METHOD") is not None:
+                raise ValueError("Reserved rendezvous cannot override DIST_INIT_METHOD")
+            if world_size <= 0 or not 0 <= rank < world_size:
+                raise ValueError("Reserved rendezvous requires a valid rank and world size")
+            host = os.environ.get("MASTER_ADDR")
+            port = int(os.environ.get("MASTER_PORT", "0"))
+            if not host or not 0 < port < 65536:
+                raise ValueError("Reserved rendezvous requires a valid master endpoint")
+            store = TCPStore(
+                host_name=host,
+                port=port,
+                world_size=None,
+                is_master=False,
+                wait_for_workers=False,
+                timeout=timeout if timeout is not None else torch.distributed.constants.default_pg_timeout,
+            )
+            generation = store.add(f"verl/global_pg/initializations/{rank}", 1)
+            store = torch.distributed.PrefixStore(f"verl/global_pg/{generation}", store)
+            torch.distributed.init_process_group(
+                backend=backend, rank=rank, world_size=world_size, timeout=timeout, store=store
+            )
+            return
         torch.distributed.init_process_group(
             backend=backend,
             rank=rank,

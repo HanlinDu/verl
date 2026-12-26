@@ -307,6 +307,12 @@ class Worker(WorkerHelper):
         """Get the master address and port for distributed communication."""
         return self._master_addr, self._master_port
 
+    def set_global_rendezvous_store(self, owner):
+        """Retain the CPU store owner for this physical worker's complete lifetime."""
+        if os.environ.get("VERL_RAY_EXTERNAL_STORE") != "1" or owner is None:
+            raise ValueError("Only a worker with reserved rendezvous may retain its store owner")
+        self._global_rendezvous_owner = owner
+
     def get_cuda_visible_devices(self):
         """Get the CUDA visible devices configuration."""
         import os

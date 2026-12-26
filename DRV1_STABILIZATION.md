@@ -23,6 +23,29 @@
 5. GPU-direct 失败必须终止，不回退 disk，不报告切换成功。保留批次只消费一次，最后一步不多发一批；样本、mask、log-prob、UID 在重分区后保持对应。
 6. 普通 resize 诊断是 best-effort；业务异常与 KeyboardInterrupt/SystemExit 原样传播。清理失败单独记录并附注于原始异常。严格统一 trace 与权重观测写失败仍是验收失败，不应用普通诊断的吞错策略。
 
+### 启动 rendezvous 的所有权
+
+hybrid shared-pool 必须先启动 rollout 副本，让 vLLM 在训练模型分配之前评估可用显存。
+不能因此把一个“探测为空闲、随后关闭 socket”的端口地址悬空留给后续训练初始化：
+延迟期间其他 socket 可以占用它，导致训练 TCPStore 报 `EADDRINUSE`。
+
+该路径由 CPU-only Ray actor 在 `port=0` 上创建真实 TCPStore，持有监听后才发布地址。
+训练 rank（包括 rank zero）全部作为客户端连接，不再次竞争绑定同一端口。
+所有者由控制侧视图和实际 physical worker 同时持有；spawn、fused 和 subgroup
+视图不会提前释放它。构造失败会尝试清理本次已创建的 worker 与 store owner，
+清理异常不能覆盖原始异常或中断。正常生命周期结束后，物理 worker 不再持有 store，
+其监听端口才能释放。
+
+模式仅在 `dynamic_resize_shared_pool_enabled(config) && hybrid_engine` 时自动启用。
+关闭 resize 的普通路径保持原初始化方式；不增加权重发布或 GPU 同步，也不重排上述显存预算顺序。
+该模式拒绝手工 master 地址/端口、端口范围、detached worker 和冲突的 `DIST_INIT_METHOD`。
+`VERL_RAY_EXTERNAL_STORE` 是受保护的内部信号，不是用户用来指向任意外部服务的开关。
+它不改变 vLLM 独立创建的 rendezvous。
+
+同一物理组重新初始化默认 process group 时使用独立的 store 前缀，避免复用旧 rendezvous key。
+初始化 generation、权重同步 group generation、`weight_version`、batch ID 仍是不同标识。
+失败初始化不通过自动重试或换一个随机端口伪装成成功；必须保留失败并重新建立一致的组生命周期。
+
 ### 续训与更新指标证据
 
 `actor_update_end` 在开启统一 trace 时记录已经返回的 actor loss、grad norm 和学习率标量，

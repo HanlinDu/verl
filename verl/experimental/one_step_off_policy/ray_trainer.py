@@ -1737,6 +1737,13 @@ class OneStepOffRayTrainer(SeparateRayPPOTrainer):
             result["resize/retained_batch_switched"] = int(switched)
         return result
 
+    def _worker_group_options(self):
+        """Reserve hybrid startup rendezvous before prelaunching rollout servers."""
+        options = dict(super()._worker_group_options())
+        if dynamic_resize_shared_pool_enabled(self.config) and getattr(self, "hybrid_engine", False):
+            options["reserve_global_store"] = True
+        return options
+
     def _init_resource_pools(self):
         self.resource_pool_manager.create_resource_pool()
         self._dynamic_resize_rollout_resource_pool = None
